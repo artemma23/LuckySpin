@@ -36,6 +36,11 @@ typedef CFFGLPlugin PluginBase;
 #include <map>
 #include <memory>
 #include <mutex>
+#include <condition_variable>
+#include <deque>
+#include <set>
+#include <thread>
+#include <atomic>
 #include <random>
 #include <string>
 #include <vector>
@@ -499,7 +504,7 @@ static int exifOrientation( const unsigned char* d, size_t n )
 	return 1;
 }
 
-static std::shared_ptr< Image > loadImage( const std::string& path )
+static std::shared_ptr< Image > loadImage( const std::string& path, int MAXD = 640 )
 {
 	std::string raw;
 	if( !readFileUtf8Path( path, raw ) ) return nullptr;
@@ -508,7 +513,6 @@ static std::shared_ptr< Image > loadImage( const std::string& path )
 	if( !p ) return nullptr;
 	int orient = exifOrientation( (const unsigned char*)raw.data(), raw.size() );
 	// box downscale
-	const int MAXD = 640;
 	int f = 1;
 	while( std::max( w, h ) / f > MAXD ) f++;
 	int sw = w / f, sh = h / f;
@@ -627,6 +631,46 @@ struct Canvas
 			if( half == 1 ) c *= clamp01( b - cy + 0.5f );
 			return c;
 		}, color );
+	}
+	// every sector of a wheel in one pass over the disc (big lists: 500 thin wedges drawn one by one
+	// would each scan a large bounding box); the edge between neighbours is antialiased
+	template< class F >
+	void fillSectors( float cx, float cy, float r, int n, float startDeg, F colorOf )
+	{
+		const int x0 = std::max( 0, (int)std::floor( cx - r - 1 ) ), x1 = std::min( W - 1, (int)std::ceil( cx + r + 1 ) );
+		const int y0 = std::max( 0, (int)std::floor( cy - r - 1 ) ), y1 = std::min( H - 1, (int)std::ceil( cy + r + 1 ) );
+		const double step = 2 * M_PI / n, a0 = startDeg * M_PI / 180.0;
+		auto mix = []( uint32_t a, uint32_t b, float t ) {
+			uint32_t o = 0;
+			for( int sh = 0; sh <= 24; sh += 8 )
+			{
+				float va = ( ( a >> sh ) & 255 ), vb = ( ( b >> sh ) & 255 );
+				o |= (uint32_t)( va + ( vb - va ) * t + 0.5f ) << sh;
+			}
+			return o;
+		};
+		for( int y = y0; y <= y1; y++ )
+			for( int x = x0; x <= x1; x++ )
+			{
+				float dx = x + 0.5f - cx, dy = y + 0.5f - cy;
+				float d = std::sqrt( dx * dx + dy * dy );
+				float c = clamp01( r - d + 0.5f );
+				if( c <= 0 ) continue;
+				double a = std::atan2( (double)dy, (double)dx ) - a0;
+				a = std::fmod( a, 2 * M_PI );
+				if( a < 0 ) a += 2 * M_PI;
+				double f = a / step;
+				int i    = std::min( n - 1, (int)f );
+				double fr = f - i;
+				uint32_t col = colorOf( i );
+				double edge = std::min( fr, 1.0 - fr ) * step * d;// distance to the nearer edge, in pixels
+				if( edge < 0.5 && d > 1.f )
+				{
+					int j = fr < 0.5 ? ( i + n - 1 ) % n : ( i + 1 ) % n;
+					col   = mix( col, colorOf( j ), (float)( 0.5 - edge ) );
+				}
+				blend( x, y, col, c );
+			}
 	}
 	void fillPie( float x, float y, float d, float startDeg, float sweepDeg, uint32_t color )
 	{
@@ -889,7 +933,10 @@ static bool isHeaderRow( const std::vector< std::string >& cells )
 {
 	static const char* words[] = { "name", "first name", "last name", "full name", "surname", "participant", "participants",
 	                               u8"ім'я", u8"імя", u8"ім’я", u8"прізвище", u8"повне ім'я", u8"повне ім’я", u8"піб", u8"учасник", u8"учасники",
-	                               u8"имя", u8"фамилия", u8"фио", "№", "#", "no", "n" };
+	                               u8"имя", u8"фамилия", u8"фио", "№", "#", "no", "n",
+	                               "data", "list", "phone", "phones", "email", "e-mail", "mail", "contacts", "tel",
+	                               u8"дані", u8"данные", u8"список", u8"телефон", u8"телефони", u8"номер", u8"номер телефону",
+	                               u8"пошта", u8"контакти", u8"контакты" };
 	int hits = 0;
 	for( auto& c : cells )
 	{
@@ -1075,6 +1122,344 @@ static bool rebuildRows( const std::string& line, std::vector< std::vector< std:
 	return false;
 }
 
+// ---------------------------------------------------------------- phone numbers
+// "+380 (67) 412-89-34", "0674128934", "380 674128934", "380674128934", "8 067 ..." -> one style
+static std::string phoneDigits( const std::string& s )
+{
+	std::string d;
+	for( char c : s ) if( c >= '0' && c <= '9' ) d += c;
+	return d;
+}
+// only characters a phone number is written with, and at least one digit
+static bool isPhoneToken( const std::string& t )
+{
+	if( t.empty() ) return false;
+	bool dig = false;
+	for( char c : t )
+	{
+		if( c >= '0' && c <= '9' ) dig = true;
+		else if( !( c == '+' || c == '(' || c == ')' || c == '-' || c == '.' || c == '/' ) ) return false;
+	}
+	return dig;
+}
+static bool isPhoneCell( const std::string& c )
+{
+	std::string t = trimWs( c );
+	if( t.empty() ) return false;
+	std::string tok;
+	for( char ch : t ) { if( ch == ' ' || ch == '\t' ) { if( !tok.empty() && !isPhoneToken( tok ) ) return false; tok.clear(); } else tok += ch; }
+	if( !tok.empty() && !isPhoneToken( tok ) ) return false;
+	size_t n = phoneDigits( t ).size();
+	return n >= 9 && n <= 15;
+}
+// "name@domain.tld"
+static bool isEmailToken( const std::string& t )
+{
+	size_t at = t.find( '@' );
+	return at != std::string::npos && at > 0 && t.find( '.', at + 2 ) != std::string::npos && t.find( '@', at + 1 ) == std::string::npos
+	    && t.back() != '.';
+}
+static std::string formatPhone( const std::string& raw )
+{
+	std::string d = phoneDigits( raw );
+	if( d.size() == 11 && d.compare( 0, 2, "80" ) == 0 ) d = "3" + d;    // 8 067 ... (old style)
+	if( d.size() == 10 && d[ 0 ] == '0' ) d = "38" + d;                  // 067 ...
+	if( d.size() == 9 && d[ 0 ] != '0' ) d = "380" + d;                  // 67 412 89 34
+	if( d.size() == 12 && d.compare( 0, 3, "380" ) == 0 )
+		return "+380 (" + d.substr( 3, 2 ) + ") " + d.substr( 5, 3 ) + "-" + d.substr( 8, 2 ) + "-" + d.substr( 10, 2 );
+	// someone else's numbering plan: keep it as written, spaces tidied
+	std::string o, t = trimWs( raw );
+	for( char c : t ) { if( c == ' ' && !o.empty() && o.back() == ' ' ) continue; o += c; }
+	return o;
+}
+// digits a number that starts like this one has in full (0 = unknown)
+static size_t phoneTarget( const std::string& d, bool plus )
+{
+	if( d.size() >= 3 && d.compare( 0, 3, "380" ) == 0 ) return 12;
+	if( d.size() >= 2 && d.compare( 0, 2, "38" ) == 0 && plus ) return 12;
+	if( !d.empty() && d[ 0 ] == '0' ) return 10;
+	if( d.size() >= 2 && d.compare( 0, 2, "80" ) == 0 && !plus ) return 11;
+	return 0;
+}
+static bool isLetterCp( uint32_t c ) { return isUpperCp( c ) || isLowerCp( c ) || c == 0x456 || c == 0x457 || c == 0x454 || c == 0x406 || c == 0x407 || c == 0x404 || c == '\'' || c == 0x2019; }
+static bool isPhoneCp( uint32_t c ) { return ( c >= '0' && c <= '9' ) || c == '+' || c == '(' || c == ')' || c == '-'; }
+// cells glued together when a host drops the TABs: "1ОлександрКоваленко+380 (67) 412-89-34oleksandr@gmail.com"
+// -> "1 Олександр Коваленко +380 (67) 412-89-34 oleksandr@gmail.com". Only used when such glue is present.
+static std::string deglue( const std::string& text )
+{
+	U32 u = utf8Decode( text );
+	bool glued = false;
+	for( size_t i = 1; i < u.size(); i++ )
+		if( ( isLetterCp( u[ i - 1 ] ) && u[ i ] == '+' ) || ( u[ i - 1 ] >= '0' && u[ i - 1 ] <= '9' && u[ i ] >= 0x400 && u[ i ] < 0x500 ) ) { glued = true; break; }
+	std::vector< bool > cut( u.size() + 1, false );
+	for( size_t i = 1; i < u.size() && glued; i++ )
+	{
+		uint32_t a = u[ i - 1 ], b = u[ i ];
+		bool ad = a >= '0' && a <= '9';
+		if( isLetterCp( a ) && ( b == '+' || ( b >= '0' && b <= '9' && a >= 0x400 ) ) ) cut[ i ] = true;   // Коваленко|+380
+		else if( ad && b >= 0x400 && b < 0x500 ) cut[ i ] = true;                                         // 1|Олександр
+		else if( isLowerCp( a ) && isUpperCp( b ) ) cut[ i ] = true;                                       // Олександр|Коваленко
+		else if( ( a == ')' || a == '.' ) && b >= 0x400 && b < 0x500 ) cut[ i ] = true;
+	}
+	// a phone glued to an e-mail: "...89-34oleksandr@..." -> cut where the digits end
+	for( size_t i = 0; i < u.size(); i++ )
+	{
+		if( u[ i ] != '@' ) continue;
+		size_t st = i;
+		while( st > 0 && u[ st - 1 ] != ' ' && !cut[ st ] ) st--;
+		// st = start of the token holding '@'; phone characters at its front belong to the number before
+		size_t j = st;
+		while( j < i && isPhoneCp( u[ j ] ) ) j++;
+		if( j > st && j < i && ( u[ j - 1 ] >= '0' && u[ j - 1 ] <= '9' ) && isLetterCp( u[ j ] ) )
+		{
+			size_t dg = 0;
+			bool dash = false;
+			for( size_t k = st; k < j; k++ ) { if( u[ k ] >= '0' && u[ k ] <= '9' ) dg++; else dash = true; }
+			// the end of a number ("412-89-34", "34") or a whole number glued on; "2001kate@" stays whole
+			if( dash || dg <= 2 || dg >= 9 ) cut[ j ] = true;
+		}
+	}
+	bool any = false;
+	for( bool c : cut ) any = any || c;
+	if( !any ) return text;
+	std::string o;
+	for( size_t i = 0; i < u.size(); i++ ) { if( cut[ i ] && !o.empty() && o.back() != ' ' ) o += ' '; putUtf8( o, u[ i ] ); }
+	return o;
+}
+// common first names: tell "Анна" + "Олійник Максим" apart when Resolume 6 squeezed the lines into one
+static bool isFirstName( const std::string& w )
+{
+	static const std::set< std::string > names = { u8"andrii", u8"anna", u8"artem", u8"barbara", u8"charles", u8"david", u8"dmytro", u8"elizabeth", u8"iryna", u8"james", u8"jennifer", u8"jessica", u8"john", u8"joseph", u8"karen", u8"linda", u8"maksym", u8"maria", u8"mary", u8"michael", u8"mykhailo", u8"nazar", u8"oleksandr", u8"olena", u8"patricia", u8"richard", u8"robert", u8"sarah", u8"serhii", u8"sofia", u8"susan", u8"taras", u8"thomas", u8"william", u8"yulia", u8"александр", u8"александра", u8"алексей", u8"алина", u8"алла", u8"аліна", u8"андрей", u8"андрій", u8"анна", u8"антон", u8"аня", u8"артем", u8"артур", u8"артём", u8"богдан", u8"богдана", u8"борис", u8"в'ячеслав", u8"вʼячеслав", u8"вадим", u8"валентин", u8"валентина", u8"валерий", u8"валерия", u8"валерій", u8"валерія", u8"василий", u8"василь", u8"вероніка", u8"виктор", u8"виктория", u8"виталий", u8"влад", u8"владимир", u8"владислав", u8"володимир", u8"вячеслав", u8"вікентій", u8"віктор", u8"вікторія", u8"віталій", u8"галина", u8"ганна", u8"давид", u8"данило", u8"даниїл", u8"дар'я", u8"дарʼя", u8"дарина", u8"дарья", u8"денис", u8"диана", u8"дмитрий", u8"дмитро", u8"діана", u8"ева", u8"евгений", u8"евгения", u8"едуард", u8"екатерина", u8"елена", u8"елизавета", u8"емілія", u8"жанна", u8"захар", u8"злата", u8"зоряна", u8"иван", u8"игорь", u8"илья", u8"ирина", u8"карина", u8"каріна", u8"катерина", u8"кирилл", u8"кирило", u8"константин", u8"костянтин", u8"ксения", u8"ксенія", u8"лариса", u8"леонид", u8"леонід", u8"лилия", u8"любов", u8"любовь", u8"людмила", u8"лілія", u8"максим", u8"мар'яна", u8"маргарита", u8"марина", u8"мария", u8"марко", u8"марія", u8"матвій", u8"мирон", u8"мирослав", u8"михаил", u8"михайло", u8"міла", u8"мілана", u8"надежда", u8"надія", u8"назар", u8"наталья", u8"наталя", u8"наталія", u8"никита", u8"нина", u8"нікіта", u8"ніна", u8"оксана", u8"олег", u8"олександр", u8"олександра", u8"олексій", u8"олена", u8"ольга", u8"остап", u8"павел", u8"павло", u8"петр", u8"петро", u8"платон", u8"полина", u8"поліна", u8"пётр", u8"роман", u8"ростислав", u8"руслан", u8"светлана", u8"світлана", u8"сергей", u8"сергій", u8"соломія", u8"софия", u8"софія", u8"станислав", u8"станіслав", u8"степан", u8"тарас", u8"татьяна", u8"тетяна", u8"тимофей", u8"тимофій", u8"тимур", u8"уляна", u8"федір", u8"христина", u8"юлия", u8"юлія", u8"юрий", u8"юрій", u8"яна", u8"ярослав", u8"ярослава", u8"єва", u8"євген", u8"євгеній", u8"євгенія", u8"єлизавета", u8"іван", u8"ігор", u8"ілля", u8"інеса", u8"інна", u8"ірина" };
+	std::string o;
+	for( uint32_t c : utf8Decode( w ) ) putUtf8( o, lowerCp( c ) );
+	for( auto& ch : o ) ch = (char)std::tolower( (unsigned char)ch );
+	return names.count( o ) > 0;
+}
+static bool isPatronymic( const std::string& w )
+{
+	static const char* suf[] = { u8"ович", u8"евич", u8"йович", u8"івна", u8"ївна", u8"овна", u8"евна", u8"ична" };
+	for( const char* s : suf )
+	{
+		size_t n = std::strlen( s );
+		if( w.size() > n && w.compare( w.size() - n, n, s ) == 0 ) return true;
+	}
+	return false;
+}
+// Read the text as phone numbers, possibly with names: a pasted column of numbers (line breaks may have
+// become spaces), or a flattened table "1 Olena Shevchuk +380 (67) 412-89-34 2 Andrii ...".
+// Returns false when the text is not that, so the name parser can have a go.
+static bool parsePhones( const std::string& rawText, std::vector< std::string >& out )
+{
+	const std::string text = deglue( rawText );
+	// tokens; "\n" marks a hard break (line break, comma, semicolon, TAB)
+	std::vector< std::string > tok;
+	{
+		std::string cur;
+		auto push = [&]() { if( !cur.empty() ) tok.push_back( cur ); cur.clear(); };
+		for( size_t i = 0; i < text.size(); i++ )
+		{
+			unsigned char c = (unsigned char)text[ i ];
+			if( c == ' ' ) push();
+			else if( c == 0xC2 && i + 1 < text.size() && (unsigned char)text[ i + 1 ] == 0xA0 ) { push(); i++; }
+			else if( c == '\t' ) { push(); tok.push_back( "\t" ); }// next cell of the same row
+			else if( c == '\n' || c == ',' || c == ';' ) { push(); tok.push_back( "\n" ); }
+			else cur += (char)c;
+		}
+		push();
+	}
+	struct Item { bool phone; std::string text; };
+	std::vector< Item > items;
+	std::string cur, curD;
+	bool curPlus = false;
+	auto finish = [&]() {
+		if( cur.empty() ) return;
+		if( curD.size() >= 9 && curD.size() <= 15 ) items.push_back( { true, cur } );
+		else items.push_back( { false, cur } );// too short: a row number or a stray figure
+		cur.clear(); curD.clear(); curPlus = false;
+	};
+	for( size_t i = 0; i < tok.size(); i++ )
+	{
+		const std::string& t = tok[ i ];
+		if( t == "\n" ) { finish(); items.push_back( { false, "\n" } ); continue; }
+		if( t == "\t" ) { finish(); continue; }
+		if( isEmailToken( t ) ) { finish(); items.push_back( { true, t } ); continue; }
+		if( !isPhoneToken( t ) ) { finish(); items.push_back( { false, t } ); continue; }
+		std::string d = phoneDigits( t );
+		bool plus = t[ 0 ] == '+';
+		if( !cur.empty() )
+		{
+			size_t target = phoneTarget( curD, curPlus );
+			bool full = target ? curD.size() >= target : ( curD.size() >= 9 && ( plus || d.size() >= 7 ) );
+			if( plus || full || ( target && curD.size() + d.size() > target ) ) finish();
+		}
+		if( cur.empty() )
+		{
+			// "1", "2" ... in front of a number is a row number, not its start ("38"/"380"/"0.." are starts)
+			bool rowNo = !plus && d.size() <= 3 && d[ 0 ] != '0' && d != "38" && d != "380" && d != "8";
+			if( rowNo && i + 1 < tok.size() && tok[ i + 1 ] != "\n" && isPhoneToken( tok[ i + 1 ] ) ) { items.push_back( { false, t } ); continue; }
+			curPlus = plus;
+		}
+		if( !cur.empty() ) cur += ' ';
+		cur += t;
+		curD += d;
+	}
+	finish();
+
+	// contacts with no words between them belong to one row, unless the same kind comes again
+	// ("+380.. mail@.. +380.. mail@.." = two rows); the first contact of a row stands for it.
+	// The words before each row's contacts are kept line by line (lines[k][line][word]).
+	typedef std::vector< std::vector< std::string > > Lines;
+	bool rowNumbers = false;
+	std::vector< std::string > first;
+	std::vector< Lines > lines( 1 );
+	{
+		int kinds = 0;
+		bool inGroup = false;
+		auto newLine = [ & ]() { if( lines.back().empty() || !lines.back().back().empty() ) lines.back().push_back( {} ); };
+		lines.back().push_back( {} );
+		for( auto& it : items )
+		{
+			if( it.phone )
+			{
+				int k = isEmailToken( it.text ) ? 2 : 1;
+				if( inGroup && !( kinds & k ) ) { kinds |= k; continue; }
+				first.push_back( it.text );
+				lines.push_back( Lines( 1 ) );
+				kinds = k;
+				inGroup = true;
+				continue;
+			}
+			if( it.text == "\n" ) { newLine(); continue; }
+			inGroup = false;
+			if( isNumberCell( it.text ) ) { lines.back() = Lines( 1 ); rowNumbers = true; continue; }// a row number starts a new row
+			lines.back().back().push_back( it.text );
+		}
+		for( auto& r : lines ) r.erase( std::remove_if( r.begin(), r.end(), []( const std::vector< std::string >& l ) { return l.empty(); } ), r.end() );
+	}
+	const size_t phones = first.size();
+	if( phones == 0 ) return false;
+	auto contact = []( const std::string& c ) { return isEmailToken( c ) ? c : formatPhone( c ); };
+	// a header line in front of everything ("Данные", "Телефон", "Ім'я Прізвище Телефон")
+	if( lines[ 0 ].size() > 1 && isHeaderRow( lines[ 0 ].front() ) ) lines[ 0 ].erase( lines[ 0 ].begin() );
+	bool headerWords = false;// header words left in front of the first name ("Ім'я та прізвище ...")
+	if( lines[ 0 ].size() == 1 )
+	{
+		auto& l = lines[ 0 ][ 0 ];// one flattened line: drop leading header words ("Данные Олександр ...")
+		size_t h = 0;
+		while( h < l.size() && isHeaderRow( std::vector< std::string >{ l[ h ] } ) ) h++;
+		l.erase( l.begin(), l.begin() + h );
+		for( auto& w : l ) if( isHeaderRow( std::vector< std::string >{ w } ) ) headerWords = true;
+		if( l.empty() ) lines[ 0 ].clear();
+	}
+	std::vector< std::vector< std::string > > runs;// all words before row k
+	for( auto& r : lines )
+	{
+		runs.push_back( {} );
+		for( auto& l : r ) runs.back().insert( runs.back().end(), l.begin(), l.end() );
+	}
+	// the people in a stretch of words: a line of 2+ words is one person, two one-word lines in a row
+	// are first + last name ("Олександр" / "Коваленко"), a long run without line breaks is split in pairs
+	auto people = []( const Lines& r ) {
+		std::vector< std::string > o;
+		std::string pend;
+		auto joinW = []( const std::vector< std::string >& w, size_t a, size_t b ) {
+			std::string x;
+			for( size_t i = a; i < b; i++ ) { if( !x.empty() ) x += ' '; x += w[ i ]; }
+			return x;
+		};
+		for( auto& l : r )
+		{
+			if( l.size() == 1 )
+			{
+				if( pend.empty() ) pend = l[ 0 ];
+				else { o.push_back( pend + " " + l[ 0 ] ); pend.clear(); }
+				continue;
+			}
+			if( !pend.empty() ) { o.push_back( pend ); pend.clear(); }
+			// three words, no patronymic, first and last are first names: "Анна Олійник Максим" = two people
+			if( l.size() == 3 && r.size() == 1 && isFirstName( l[ 0 ] ) && isFirstName( l[ 2 ] ) && !isFirstName( l[ 1 ] )
+			    && !isPatronymic( l[ 1 ] ) && !isPatronymic( l[ 2 ] ) )
+			{
+				o.push_back( l[ 0 ] );
+				o.push_back( joinW( l, 1, 3 ) );
+				continue;
+			}
+			if( l.size() <= 3 || r.size() > 1 ) { o.push_back( joinW( l, 0, l.size() ) ); continue; }
+			std::vector< std::string > rev;// one flattened line: pairs, counted from the end
+			size_t e = l.size();
+			while( e >= 2 ) { rev.push_back( joinW( l, e - 2, e ) ); e -= 2; }
+			if( e == 1 ) rev.push_back( l[ 0 ] );
+			o.insert( o.end(), rev.rbegin(), rev.rend() );
+		}
+		if( !pend.empty() ) o.push_back( pend );
+		return o;
+	};
+
+	size_t inner = 0;// names after the first number
+	for( size_t k = 1; k < phones; k++ ) if( !runs[ k ].empty() ) inner++;
+	bool trailing = !runs[ phones ].empty();
+
+	out.clear();
+	if( inner == 0 && !trailing && people( lines[ 0 ] ).size() <= 1 )
+	{
+		// numbers only; words in front of the first one are a header ("Номер телефону")
+		for( auto& c : first ) out.push_back( contact( c ) );
+		return true;
+	}
+	auto join = []( const std::vector< std::string >& w, size_t keep ) {
+		std::string s;
+		for( size_t i = w.size() > keep ? w.size() - keep : 0; i < w.size(); i++ ) { if( !s.empty() ) s += ' '; s += w[ i ]; }
+		return s;
+	};
+	// One column / a plain list (no table cells, no row numbers, no e-mails): every line is a participant,
+	// numbers included ("Олена Шевчук" / "+380 ..." / "Тетяна" / "(068) ...").
+	// In a table a row's number belongs to the name in the same row.
+	bool emails = false;
+	for( auto& c : first ) emails = emails || isEmailToken( c );
+	const bool table = rawText.find( '\t' ) != std::string::npos || rowNumbers || emails;
+	if( !table )
+	{
+		for( size_t k = 0; k <= phones; k++ )
+		{
+			for( auto& p : people( lines[ k ] ) ) out.push_back( p );
+			if( k < phones ) out.push_back( contact( first[ k ] ) );
+		}
+		return true;
+	}
+	bool onePerRow = true;// every stretch between numbers holds exactly one person
+	for( size_t k = 1; k < phones; k++ ) if( people( lines[ k ] ).size() != 1 ) { onePerRow = false; break; }
+	// name, then number: "Olena Shevchuk +380 ... Andrii Melnyk +380 ..."
+	if( onePerRow && inner == phones - 1 && !runs[ 0 ].empty() && runs[ phones ].size() <= 1 && ( people( lines[ 0 ] ).size() <= 1 || headerWords ) )
+	{
+		// a header row without row numbers leaves extra words in front of the first name: keep as many
+		// words as the next name has ("Ім'я та прізвище Номер телефону Олександр Коваленко")
+		size_t typical = phones > 1 ? runs[ 1 ].size() : runs[ 0 ].size();
+		for( size_t k = 0; k < phones; k++ )
+			out.push_back( join( runs[ k ], k == 0 && runs[ 0 ].size() > typical + 1 ? typical : runs[ k ].size() ) );
+		return true;
+	}
+	// number first, then the name: "+380 ... Olena Shevchuk +380 ... Andrii ..."
+	if( runs[ 0 ].empty() || ( isHeaderRow( runs[ 0 ] ) ) )
+	{
+		bool ok = true;
+		for( size_t k = 1; k <= phones; k++ ) if( people( lines[ k ] ).size() != 1 ) { ok = false; break; }
+		if( ok )
+		{
+			for( size_t k = 1; k <= phones; k++ ) out.push_back( join( runs[ k ], runs[ k ].size() ) );
+			return true;
+		}
+	}
+	// a mixed list: names (some split over two lines, some without a number) and numbers in between.
+	// Everyone is a participant; a number with no name in front of it stands for its owner.
+	for( size_t k = 0; k <= phones; k++ )
+	{
+		auto ppl = people( lines[ k ] );
+		if( ppl.empty() && k < phones ) out.push_back( contact( first[ k ] ) );
+		for( auto& p : ppl ) out.push_back( p );
+	}
+	return true;
+}
+
 static std::vector< std::string > parseNameList( std::string text, bool csv )
 {
 	std::vector< std::string > names;
@@ -1088,6 +1473,11 @@ static std::vector< std::string > parseNameList( std::string text, bool csv )
 			putUtf8( o, c );
 		}
 		text = o;
+	}
+	{
+		// phone numbers (alone or next to names), even when line breaks were lost
+		std::vector< std::string > ph;
+		if( parsePhones( text, ph ) && !ph.empty() ) return ph;
 	}
 	{
 		std::string t = trimWs( text );
@@ -1182,10 +1572,98 @@ static void buildEmojiAtlas( std::vector< uint32_t >& atlas )
 // ---------------------------------------------------------------------------------------------
 // Plugin
 // ---------------------------------------------------------------------------------------------
+// Photos are decoded on a worker thread: hundreds of camera pictures decoded at once would stall the
+// host for many seconds. A picture that is not ready yet is drawn as an empty frame and filled in later.
+class PhotoLoader
+{
+public:
+	PhotoLoader() { th = std::thread( [ this ] { loop(); } ); }
+	~PhotoLoader()
+	{
+		{ std::lock_guard< std::mutex > l( m ); stop = true; }
+		cv.notify_all();
+		if( th.joinable() ) th.join();
+	}
+	// the picture if it is decoded; otherwise asks for it before everything else and returns null
+	std::shared_ptr< Image > get( const std::string& p )
+	{
+		if( p.empty() ) return nullptr;
+		std::lock_guard< std::mutex > l( m );
+		auto it = done.find( p );
+		if( it != done.end() ) return it->second;
+		front( p );
+		return nullptr;
+	}
+	// ask for pictures ahead of time (urgent: in this order, before the rest of the queue)
+	void prefetch( const std::vector< std::string >& paths, bool urgent )
+	{
+		std::lock_guard< std::mutex > l( m );
+		if( urgent )
+			for( auto i = paths.rbegin(); i != paths.rend(); ++i ) { if( !i->empty() && !done.count( *i ) ) front( *i ); }
+		else
+			for( auto& p : paths )
+				if( !p.empty() && !done.count( p ) && !queued.count( p ) ) { queued.insert( p ); q.push_back( p ); }
+		cv.notify_one();
+	}
+	// forget pictures nobody uses any more; a new size limit reloads everything
+	void keepOnly( const std::set< std::string >& paths, int maxSide )
+	{
+		std::lock_guard< std::mutex > l( m );
+		if( maxSide != side ) { done.clear(); side = maxSide; }
+		for( auto it = done.begin(); it != done.end(); ) it = paths.count( it->first ) ? std::next( it ) : done.erase( it );
+		std::deque< std::string > nq;
+		for( auto& p : q ) if( paths.count( p ) ) nq.push_back( p ); else queued.erase( p );
+		q.swap( nq );
+	}
+	bool has( const std::string& p ) { std::lock_guard< std::mutex > l( m ); return done.count( p ) > 0; }
+	unsigned generation() const { return gen.load(); }
+
+private:
+	void front( const std::string& p )
+	{
+		if( queued.count( p ) ) { auto it = std::find( q.begin(), q.end(), p ); if( it != q.end() ) q.erase( it ); }
+		queued.insert( p );
+		q.push_front( p );
+		cv.notify_one();
+	}
+	void loop()
+	{
+		for( ;; )
+		{
+			std::string p;
+			int s;
+			{
+				std::unique_lock< std::mutex > l( m );
+				cv.wait( l, [ this ] { return stop || !q.empty(); } );
+				if( stop ) return;
+				p = q.front();
+				q.pop_front();
+				s = side;
+			}
+			auto img = loadImage( p, s );
+			{
+				std::lock_guard< std::mutex > l( m );
+				queued.erase( p );
+				if( s == side ) done[ p ] = img;// null = could not be read; not asked again
+			}
+			gen++;
+		}
+	}
+	std::mutex m;
+	std::condition_variable cv;
+	std::deque< std::string > q;
+	std::set< std::string > queued;
+	std::map< std::string, std::shared_ptr< Image > > done;
+	int side = 640;
+	bool stop = false;
+	std::atomic< unsigned > gen{ 0 };
+	std::thread th;
+};
+
 struct Entry
 {
 	U32 name;
-	std::shared_ptr< Image > photo;
+	std::string photo;// picture file, "" = none
 };
 
 class WheelOfFortune : public PluginBase
@@ -1653,14 +2131,22 @@ private:
 	struct Win
 	{
 		U32 name;
-		std::shared_ptr< Image > photo;
+		std::string photo;
 	};
 	std::vector< Win > winners;// every winner since the last Reset, in order
 	double listToggle = -1e9;
 	float listA = 0.f;
 	double lastUpdate = -1.0;
 	bool listDirty = true;
-	std::map< std::string, std::shared_ptr< Image > > photoCache;
+	PhotoLoader photos;
+	unsigned photoGen = 0;
+	std::set< std::string > waiting;// pictures on screen that were not decoded yet when drawn
+	std::shared_ptr< Image > photoOf( const std::string& p )
+	{
+		auto img = photos.get( p );
+		if( !img && !p.empty() ) waiting.insert( p );
+		return img;
+	}
 	int winner = -1;
 	double angle = 0, spinStartAngle = 0, spinDelta = 0, spinDuration = 7, spinStartTime = 0, celebrateStart = -1e9;
 	double t0 = nowSec(), lastTick = -1e9;
@@ -1728,6 +2214,15 @@ private:
 	// ---- per-frame logic ----
 	void update( double now )
 	{
+		if( !waiting.empty() && photos.generation() != photoGen )
+		{
+			// a picture that was missing on screen has arrived: draw it in
+			photoGen = photos.generation();
+			bool any = false;
+			for( auto it = waiting.begin(); it != waiting.end(); )
+				if( photos.has( *it ) ) { any = true; it = waiting.erase( it ); } else ++it;
+			if( any ) overlayDirty = cardDirty = listDirty = true;
+		}
 		{
 			double dt = lastUpdate < 0 ? 0.0 : std::clamp( now - lastUpdate, 0.0, 1.0 );
 			lastUpdate = now;
@@ -1866,14 +2361,6 @@ private:
 	long long txtTime = -2;
 
 	// ---- participants ----
-	std::shared_ptr< Image > cachedPhoto( const std::string& path )
-	{
-		auto it = photoCache.find( path );
-		if( it != photoCache.end() ) return it->second;
-		auto img           = loadImage( path );
-		photoCache[ path ] = img;
-		return img;
-	}
 
 	void rebuild()
 	{
@@ -1904,7 +2391,7 @@ private:
 				for( auto& c : n ) if( c == '_' ) c = ' ';
 				Entry e;
 				e.name  = utf8Decode( n );
-				e.photo = cachedPhoto( photoDir + sep + f );
+				e.photo = photoDir + sep + f;
 				entries.push_back( std::move( e ) );
 			}
 		}
@@ -1931,11 +2418,21 @@ private:
 				Entry en;
 				en.name = utf8Decode( n );
 				auto it = byKey.find( keyOf( en.name ) );
-				if( it != byKey.end() ) en.photo = cachedPhoto( photoDir + sep + it->second );
+				if( it != byKey.end() ) en.photo = photoDir + sep + it->second;
 				entries.push_back( std::move( en ) );
 			}
 		}
 
+		{
+			// fewer pixels per picture when there are many of them (500 x 256 px = ~130 MB)
+			std::vector< std::string > all;
+			std::set< std::string > keep;
+			for( auto& e : entries ) if( !e.photo.empty() ) { all.push_back( e.photo ); keep.insert( e.photo ); }
+			for( auto& w : winners ) if( !w.photo.empty() ) keep.insert( w.photo );
+			int side = all.size() <= 60 ? 640 : all.size() <= 150 ? 400 : 256;
+			photos.keepOnly( keep, side );
+			photos.prefetch( all, false );
+		}
 		winner              = -1;
 		angle               = 0;
 		spinning            = false;
@@ -1991,6 +2488,11 @@ private:
 			shuffleSeq[ i ] = v;
 		}
 		shuffleIdx = -1;
+		// the pictures this draw will show: winner first, then the names in the order they flash by
+		std::vector< std::string > need;
+		need.push_back( entries[ winner ].photo );
+		for( int v : shuffleSeq ) need.push_back( entries[ v ].photo );
+		photos.prefetch( need, true );
 	}
 
 	uint32_t hueShift( uint32_t c ) const
@@ -2148,6 +2650,11 @@ private:
 		return n;
 	}
 
+	// radius of the clean disc in the middle of a wheel with many sectors (where the wedges get thinner than ~3 px)
+	static float bigDiscRadius( int n, float rad, float s )
+	{
+		return std::min( rad * 0.45f, std::max( s * 65.f, n * 3.2f / ( 2.f * (float)M_PI ) ) );
+	}
 	// ---- wheel drawing (geometry identical to the original) ----
 	void drawWheel()
 	{
@@ -2158,13 +2665,26 @@ private:
 		const int n = (int)entries.size();
 		if( n > 0 )
 		{
-			const float a = 360.f / n, base = std::min( a * 4.f, 56.f ), pen = ( vals[ P_BORDER ] * 12.f + 1.f ) * s;
+			const float a = 360.f / n, base = std::min( a * 4.f, 56.f );
+			// sector lines get thinner with the sectors and start where they stop crowding together;
+			// with hundreds of names they would only paint the wheel white
+			const float arcRim = 2.f * (float)M_PI * rad / n;
+			float pen          = std::min( ( vals[ P_BORDER ] * 12.f + 1.f ) * s, arcRim * 0.2f );
+			const bool lines   = pen >= 0.6f;
+			const bool big     = n > 60;
+			const float rLine  = big ? bigDiscRadius( n, rad, s ) : 0.f;
+			// names only while they can be read: below ~12 px per sector they become dust
+			const bool labels = n <= 12 || rad * 0.93f * ( 2.f * (float)M_PI / n ) >= 12.f;
+			if( big ) canvas.fillSectors( C, C, rad, n, -90.f, [&]( int i ) { return sectorColor( i ); } );
 			for( int i = 0; i < n; i++ )
 			{
 				float start = i * a - 90.f;
-				canvas.fillPie( tl, tl, 2 * rad, start, a, sectorColor( i ) );
+				if( !big ) canvas.fillPie( tl, tl, 2 * rad, start, a, sectorColor( i ) );
 				double sr = start * M_PI / 180.0;
-				canvas.drawLine( C, C, (float)std::cos( sr ) * rad + C, (float)std::sin( sr ) * rad + C, pen, 0xbeffffff );
+				if( lines )
+					canvas.drawLine( (float)std::cos( sr ) * rLine + C, (float)std::sin( sr ) * rLine + C,
+					                 (float)std::cos( sr ) * rad + C, (float)std::sin( sr ) * rad + C, pen, 0xbeffffff );
+				if( !labels ) continue;
 				float mid = start + a * 0.5f;
 				double mr = mid * M_PI / 180.0;
 				float cosA = (float)std::cos( mr ), sinA = (float)std::sin( mr );
@@ -2194,6 +2714,16 @@ private:
 				}
 			}
 		}
+		if( n > 60 )
+		{
+			// the middle of a wheel with hundreds of wedges is a grey blur: cover it with a clean disc
+			float rd = bigDiscRadius( n, rad, s );
+			if( rd > s * 70.f )
+			{
+				canvas.fillCircle( C - rd - s * 8.f, C - rd - s * 8.f, 2 * rd + s * 16.f, GOLD );
+				canvas.fillCircle( C - rd, C - rd, 2 * rd, DARK );
+			}
+		}
 		canvas.fillCircle( C - s * 65.f, C - s * 65.f, s * 130.f, GOLD );
 		canvas.fillCircle( C - s * 49.f, C - s * 49.f, s * 98.f, DARK );
 	}
@@ -2216,17 +2746,18 @@ private:
 			float y = vals[ P_WINNERPOS ] > 0.5f ? ( tl - m ) - 4.79111f - 38.3289f : rad + C + s * 12.f + 4.79111f;
 			anc.banner  = true;
 			anc.bannerY = y;
-			if( !entries[ winner ].photo ) { anc.hubFace = true; anc.hubD = std::max( s * 300.f, 150.f ); }
+			auto wph = photoOf( entries[ winner ].photo );
+			if( !wph ) { anc.hubFace = true; anc.hubD = std::max( s * 300.f, 150.f ); }
 			canvas.fillRect( 409.242f, y, 717.517f, 38.3289f, DARK );
 			U32 t = winnerLabel( true );
 			t.insert( t.end(), entries[ winner ].name.begin(), entries[ winner ].name.end() );
 			canvas.drawFitted( t, 31.1422f, 415.23f, y + 1.19778f, 705.539f, 35.9333f );
 			// winner photo on the hub
-			if( entries[ winner ].photo )
+			if( wph )
 			{
 				float d = std::max( s * 300.f, 120.f );
 				canvas.fillCircle( C - d * 0.5f - s * 10, C - d * 0.5f - s * 10, d + s * 20, GOLD );
-				canvas.drawPhotoCircle( *entries[ winner ].photo, C, C, d );
+				canvas.drawPhotoCircle( *wph, C, C, d );
 			}
 		}
 		else if( entries.empty() )
@@ -2283,7 +2814,7 @@ private:
 		const float top = 214, bottom = W - 60, rowH = std::min( 96.f, ( bottom - top ) / rows );
 		const float colW = ( W - 120 ) / cols, fs = rowH * 0.56f;
 		bool anyPhoto = false;
-		for( size_t k = 0; k < shown; k++ ) anyPhoto = anyPhoto || (bool)winners[ first + k ].photo;
+		for( size_t k = 0; k < shown; k++ ) anyPhoto = anyPhoto || !winners[ first + k ].photo.empty();
 		for( size_t k = 0; k < shown; k++ )
 		{
 			const Win& w = winners[ first + k ];
@@ -2299,7 +2830,7 @@ private:
 			float nx = x + d + 14;
 			if( anyPhoto )
 			{
-				if( w.photo ) list.drawPhotoCircle( *w.photo, nx + d * 0.5f, y + rowH * 0.5f, d );
+				if( auto ph = photoOf( w.photo ) ) list.drawPhotoCircle( *ph, nx + d * 0.5f, y + rowH * 0.5f, d );
 				else list.fillCircle( nx, y + ( rowH - d ) * 0.5f, d, 0xff2a2c38 );
 				nx += d + 12;
 			}
@@ -2370,11 +2901,12 @@ private:
 			card.fillRect( cx - lw * 0.5f, 70, lw, 72, 0xfff6c445, 36 );
 			card.drawFitted( lb, 44.f, cx - lw * 0.5f, 70, lw, 72, 0, 0, 1, 0, 0xff2b2f45 );
 		}
-		if( e.photo )
+		if( !e.photo.empty() )
 		{
 			float d = 430, py = label ? 420 : 390;
 			card.fillCircle( cx - d * 0.5f - 14, py - d * 0.5f - 14, d + 28, 0xffffffff );
-			card.drawPhotoCircle( *e.photo, cx, py, d );
+			if( auto ph = photoOf( e.photo ) ) card.drawPhotoCircle( *ph, cx, py, d );
+			else card.fillCircle( cx - d * 0.5f, py - d * 0.5f, d, 0xffd9dbe3 );// still loading
 			anc.faceX = cx + 205; anc.faceY = py + 150; anc.faceD = 200;
 			card.drawFittedShadow( e.name, 110.f * fsK, 40, label ? 660 : 640, W - 80, 170 );
 		}

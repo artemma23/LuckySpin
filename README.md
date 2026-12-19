@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-3.0-f6c445?style=for-the-badge" alt="version 3.0">
+  <img src="https://img.shields.io/badge/version-3.1-f6c445?style=for-the-badge" alt="version 3.1">
   <img src="docs/badges/resolume-7.svg" height="28" alt="Resolume Arena 7 supported">
   <img src="docs/badges/resolume-6.svg" height="28" alt="Resolume Arena 6 supported">
   <br>
@@ -41,6 +41,12 @@
 A plugin for **Resolume Arena / Avenue 6 and 7** that picks a random winner from a list of names or photos — on a spinning
 **wheel of fortune** or on a **randomizer card** where names shuffle, slow down and land on the winner.
 Works on **macOS** (Apple Silicon and Intel) and **Windows** (64-bit).
+
+### 🆕 What's new in 3.1
+- 📞 **Phone numbers** as participants: `+380 (67) 412-89-34`, `0674128934`, `380 674128934`, `380674128934`, `8 067 …` — all shown in one style `+380 (67) 412-89-34`
+- 🧾 **Mixed lists** of names and numbers in one column (names split over two lines, people without a number)
+- ✉️ **E-mails** as participants, or a whole table *№ · First name · Last name · Phone · E-mail* — the plugin takes the names (or the phone / e-mail when there are no names)
+- 👥 **Big lists, 100 – 500 – 1000+ people**: the wheel stays clean (names are shown while they are readable, then just coloured sectors with a clean centre), photos load in the background so Resolume never freezes
 
 ### 🆕 What's new in 3.0
 - 🎡 **Wheel** and 🃏 **Randomizer** in one plugin — 1st press of *Spin Wheel* / *Randomize* switches the view, the next press starts the draw
@@ -112,7 +118,15 @@ Documents/LuckySpin/
 - select the cells (one column with full names, or *First name* + *Last name* columns, even with the *№* column and the header row), **Copy**, paste into `participants.txt`, save. Numbers and headers are skipped, first and last names are joined automatically
 - a comma list also works: `Olena Shevchuk, Andrii Petrenko, …`
 - Resolume 7: you can also pick a `.csv` file (Excel / Sheets → *Download → CSV*) in **TXT Path**
-- with many people (40+) the names on the wheel get smaller automatically so they never overlap
+- **phone numbers** work too, in any form: `+380 (67) 412-89-34`, `0674128934`, `380 674128934`, `380674128934` — one per line, in a column, or squeezed into one line by Resolume 6. They are shown as `+380 (67) 412-89-34`
+- **a mixed list** also works: names and numbers in one column, a name split over two lines (*Олександр* / *Коваленко*), people without a number — every name and every number is a separate participant (a first name and a last name on two lines in a row stay one person). In a **table** (*Name* and *Phone* in one row) the row is one person and the name is shown
+- **e-mails** work the same way. A table *№ · First name · Last name · Phone · E-mail* gives the names; copy only the *Phone* or *E-mail* column if you want to draw by number / e-mail
+
+**Big lists (100 – 500 – 1000+ people)**
+- up to about **100–150 people** (depends on *Size*) the names are written on the wheel (they get smaller with more people); with more, the wheel shows thin coloured sectors with a clean centre, and the winner appears in the banner
+- for hundreds of people the **Randomizer** looks best: every name is shown full-size while they shuffle
+- photos load in the background (Resolume keeps running); with hundreds of photos they are kept smaller to save memory — 500 photos take about 150 MB
+- for long lists use `participants.txt` (or **TXT Path**) instead of the text field — it is easier to edit and has no length limits
 
 > Text files must be saved as **UTF-8** (default in TextEdit "Plain Text" and in Notepad).
 
@@ -183,6 +197,12 @@ Third-party: FFGL SDK, stb (public domain / MIT), GLEW, GLee, [Microsoft Fluent 
 Плагін для **Resolume Arena / Avenue 6 і 7**, який випадково вибирає переможця зі списку імен або фото. Вибір відбувається
 на **колесі фортуни**, що обертається, або на **картці рандомайзера**, де імена швидко перебираються, сповільнюються
 і зупиняються на переможці. Працює на **macOS** (Apple Silicon та Intel) і **Windows** (64-bit).
+
+### 🆕 Що нового у 3.1
+- 📞 **Номери телефонів** як учасники: `+380 (67) 412-89-34`, `0674128934`, `380 674128934`, `380674128934`, `8 067 …` — усі показуються в одному вигляді `+380 (67) 412-89-34`
+- 🧾 **Змішані списки**: імена й номери в одному стовпці (ім'я на двох рядках, люди без номера)
+- ✉️ **Пошта (e-mail)** як учасники, або ціла таблиця *№ · Ім'я · Прізвище · Телефон · Email* — плагін бере імена (або телефон / пошту, якщо імен немає)
+- 👥 **Великі списки, 100 – 500 – 1000+ людей**: колесо лишається охайним (імена видно, поки їх можна прочитати, далі — кольорові сектори з чистим центром), фото вантажаться у фоні, тож Resolume не зависає
 
 ### 🆕 Що нового у 3.0
 - 🎡 **Колесо** і 🃏 **Рандомайзер** в одному плагіні: перше натискання *Spin Wheel* / *Randomize* перемикає вигляд, наступне запускає розіграш
@@ -255,7 +275,15 @@ xattr -dr com.apple.quarantine ~/Documents/Resolume\ Arena\ 6/Extra\ Effects/Whe
 - виділіть клітинки (один стовпець з повними іменами або стовпці *Ім'я* + *Прізвище*, навіть разом зі стовпцем *№* і заголовком), **Копіювати**, вставте в `participants.txt` і збережіть. Номери й заголовки пропускаються, ім'я та прізвище з'єднуються автоматично
 - список через кому теж підходить: `Олена Шевчук, Андрій Петренко, …`
 - у Resolume 7 можна вибрати `.csv` файл (Excel / Таблиці → *Завантажити → CSV*) у **TXT Path**
-- коли учасників багато (40+), імена на колесі автоматично зменшуються, щоб не накладатися
+- **номери телефонів** теж підходять у будь-якому вигляді: `+380 (67) 412-89-34`, `0674128934`, `380 674128934`, `380674128934` — кожен з нового рядка, стовпцем або стиснуті Resolume 6 в один рядок. Показуються як `+380 (67) 412-89-34`
+- **змішаний список** теж підходить: імена й номери в одному стовпці, ім'я на двох рядках (*Олександр* / *Коваленко*), люди без номера — кожне ім'я і кожен номер стає окремим учасником (ім'я та прізвище на двох рядках поспіль лишаються однією людиною). У **таблиці** (*Ім'я* і *Телефон* в одному рядку) рядок — це одна людина, показується ім'я
+- **пошта (e-mail)** працює так само. З таблиці *№ · Ім'я · Прізвище · Телефон · Email* беруться імена; скопіюйте лише стовпець *Телефон* або *Email*, якщо розігруєте за номером / поштою
+
+**Великі списки (100 – 500 – 1000+ людей)**
+- приблизно до **100–150 людей** (залежить від *Size*) імена пишуться на колесі (що більше людей, то дрібніше); далі колесо показує тонкі кольорові сектори з чистим центром, а переможець з'являється на плашці
+- для сотень людей найкраще виглядає **Рандомайзер**: кожне ім'я під час перебору показується великим
+- фото вантажаться у фоні (Resolume працює далі); коли фото сотні, вони зберігаються меншими, щоб не займати пам'ять — 500 фото ≈ 150 МБ
+- для довгих списків краще `participants.txt` (або **TXT Path**), а не текстове поле: його легше редагувати і там немає обмежень на довжину
 
 > Текстові файли треба зберігати в кодуванні **UTF-8**: так зберігає Блокнот і TextEdit у режимі «Простий текст».
 
