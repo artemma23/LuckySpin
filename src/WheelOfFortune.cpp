@@ -3,9 +3,24 @@
 // Mode "Randomizer": a card with rotating rays where names (and photos) shuffle, slow down and land on the winner.
 // Photos: pick any image in a folder -> all jpg/png in that folder are used (as participants, or matched to names).
 
+#ifdef FFGL16
+// Resolume 6: FFGL 1.6 SDK, legacy OpenGL 2.1 context
+#include <FFGL.h>
+#include <FFGLLib.h>
+#include <FFGLPluginSDK.h>
+#ifndef GL_GENERATE_MIPMAP
+#define GL_GENERATE_MIPMAP 0x8191
+#endif
+typedef CFreeFrameGLPlugin PluginBase;
+#else
+// Resolume 7: FFGL 2.x SDK, OpenGL 4.1 core context
 #include <FFGLSDK.h>
+typedef CFFGLPlugin PluginBase;
+#endif
 #ifndef _WIN32
+#ifndef FFGL16
 #include <OpenGL/gl3.h>
+#endif
 #include <dirent.h>
 #endif
 #ifndef M_PI
@@ -24,6 +39,7 @@
 #include <random>
 #include <string>
 #include <vector>
+#include <array>
 
 #ifdef _WIN32
 #ifndef CP_UTF8
@@ -101,6 +117,63 @@ static std::string dirName( const std::string& p )
 	return k == std::string::npos ? std::string( "." ) : p.substr( 0, k );
 }
 
+#include <sys/stat.h>
+#ifdef _WIN32
+extern "C" __declspec( dllimport ) long __stdcall SHGetFolderPathW( void*, int, void*, unsigned long, wchar_t* );
+#endif
+// modification time of a file (or -1 if it does not exist)
+static long long fileMTime( const std::string& path )
+{
+#ifdef _WIN32
+	struct _stat64 st;
+	if( _wstat64( toWide( path ).c_str(), &st ) != 0 ) return -1;
+	return (long long)st.st_mtime;
+#else
+	struct stat st;
+	if( stat( path.c_str(), &st ) != 0 ) return -1;
+	return (long long)st.st_mtime;
+#endif
+}
+static void makeDir( const std::string& path )
+{
+#ifdef _WIN32
+	CreateDirectoryW( toWide( path ).c_str(), nullptr );
+#else
+	mkdir( path.c_str(), 0755 );
+#endif
+}
+static bool writeFileUtf8Path( const std::string& path, const std::string& data )
+{
+#ifdef _WIN32
+	FILE* f = _wfopen( toWide( path ).c_str(), L"wb" );
+#else
+	FILE* f = fopen( path.c_str(), "wb" );
+#endif
+	if( !f ) return false;
+	fwrite( data.data(), 1, data.size(), f );
+	fclose( f );
+	return true;
+}
+// Documents/LuckySpin
+static std::string luckyDir()
+{
+#ifdef _WIN32
+	wchar_t buf[ 1024 ] = { 0 };
+	std::string docs;
+	if( SHGetFolderPathW( nullptr, 5 /*CSIDL_PERSONAL*/, nullptr, 0, buf ) == 0 ) docs = fromWide( buf );
+	else if( const char* u = getenv( "USERPROFILE" ) ) docs = std::string( u ) + "\\Documents";
+	return docs.empty() ? std::string() : docs + "\\LuckySpin";
+#else
+	const char* h = getenv( "HOME" );
+	return h ? std::string( h ) + "/Documents/LuckySpin" : std::string();
+#endif
+}
+#ifdef _WIN32
+static const char PATH_SEP = '\\';
+#else
+static const char PATH_SEP = '/';
+#endif
+
 #define STB_TRUETYPE_IMPLEMENTATION
 #define STBTT_STATIC
 #include "stb_truetype.h"
@@ -110,27 +183,72 @@ static std::string dirName( const std::string& p )
 #define STBI_ONLY_PNG
 #define STBI_NO_STDIO
 #include "stb_image.h"
+#include "emoji_data.h"
+#include "sound.h"
 
 // ---------------------------------------------------------------------------------------------
 // Plugin info
 // ---------------------------------------------------------------------------------------------
 class WheelOfFortune;
+#ifdef FFGL16
+static FFResult __stdcall CreateWheelOfFortune( CFreeFrameGLPlugin** pp );
+static CFFGLPluginInfo PluginInfo( CreateWheelOfFortune, "VJWF", "Wheel of Fortune",
+                                   1, 0, 2, 0, FF_SOURCE, "Random participant wheel / randomizer", "LuckySpin" );
+#else
 static CFFGLPluginInfo PluginInfo( PluginFactory< WheelOfFortune >, "VJWF", "Wheel of Fortune",
-                                   2, 1, 0, 200, FF_SOURCE, "Random participant wheel / randomizer", "VJ Ostrov" );
+                                   2, 1, 2, 0, FF_SOURCE, "Random participant wheel / randomizer", "LuckySpin" );
+#endif
 
 // ---------------------------------------------------------------------------------------------
 // Shaders. mode 0 = the original wheel shader; mode 1 = randomizer card with rays.
 // ---------------------------------------------------------------------------------------------
+#ifdef FFGL16
+static const char* kVS = R"(#version 120
+attribute vec4 vPosition;attribute vec2 vUV;varying vec2 uv;void main(){gl_Position=vec4(vPosition.x,-vPosition.y,vPosition.zw);uv=vUV;}
+)";
+static const char* kFS = R"(#version 120
+varying vec2 uv;
+#define texture texture2D
+#define fragColor gl_FragColor
+uniform sampler2D wheelTex,overlayTex,cardTex,listTex,emoTex;
+)"
+#else
 static const char* kVS = R"(#version 410 core
 layout(location=0) in vec4 vPosition;layout(location=1) in vec2 vUV;out vec2 uv;void main(){gl_Position=vPosition;uv=vUV;}
 )";
 static const char* kFS = R"(#version 410 core
 in vec2 uv;out vec4 fragColor;
-uniform sampler2D wheelTex,overlayTex,cardTex;
+uniform sampler2D wheelTex,overlayTex,cardTex,listTex,emoTex;
+)"
+#endif
+R"(
 uniform vec2 aspect,pos;
 uniform float scale,angle,bg,celebrate,elapsed;
 uniform int mode;
-uniform float cardSize,time,pulse;
+uniform float cardSize,time,pulse,listAlpha;
+uniform int sprN;
+uniform vec4 sprA[8];
+uniform vec4 sprB[8];
+uniform vec4 sprC[8];
+vec4 sprites(vec2 p,vec4 r,float layer,float fade){
+ for(int i=0;i<8;i++){
+  if(i>=sprN)break;
+  if(abs(sprB[i].w-layer)>.5)continue;
+  vec2 d=(p-sprA[i].xy)/sprA[i].z;
+  float ca=cos(sprC[i].x),sa=sin(sprC[i].x);
+  vec2 l=vec2(ca*d.x+sa*d.y,-sa*d.x+ca*d.y)+.5;
+  if(all(greaterThanEqual(l,vec2(0)))&&all(lessThanEqual(l,vec2(1)))){
+   if(sprB[i].z>.5)l.x=1.-l.x;
+   vec2 uvs=sprB[i].xy+clamp(l,vec2(.004),vec2(.996))*sprC[i].zw;
+   vec4 c=texture(emoTex,uvs);
+   float band=1.-smoothstep(0.,.09,abs(l.x+l.y*.6-sprC[i].y));
+   c.rgb+=band*.55*c.a;
+   c*=sprA[i].w*fade;
+   r=c+r*(1.-c.a);
+  }
+ }
+ return r;
+}
 uniform vec3 rayA,rayB;
 void main(){
  vec2 p=(vec2(uv.x,1.-uv.y)-pos)*aspect/scale;
@@ -158,6 +276,10 @@ void main(){
    r=o+bgc*(1.-o.a);
   }
  }
+ r=sprites(p,r,0.,1.);
+ r*=1.-listAlpha;
+ if(listAlpha>0.){vec2 lq=p/cardSize+.5;if(all(greaterThanEqual(lq,vec2(0)))&&all(lessThanEqual(lq,vec2(1)))){vec4 l=texture(listTex,lq)*listAlpha;r=l+r*(1.-l.a);}
+  r=sprites(p,r,1.,listAlpha);}
  if(celebrate>0.5&&elapsed<4.){for(int i=0;i<48;i++){float f=float(i);vec2 k=vec2(fract(sin(f*12.9898+2.)*43758.5453),fract(sin(f*78.233+1.)*12345.67));vec2 d=uv-vec2(k.x+.02*sin(elapsed*3.+f),1.2-k.y*.7-elapsed*(.18+k.x*.2));if(abs(d.x)<.003&&abs(d.y)<.008){r=vec4(.5+.5*cos(f+vec3(0,2,4)),1);}}}
  r.a+=bg*(1.-r.a);fragColor=r;
 }
@@ -168,6 +290,7 @@ void main(){
 // ---------------------------------------------------------------------------------------------
 static const int TEX  = 1536;// wheel / overlay textures (as the original)
 static const int CARD = 1024;// randomizer card texture
+static const int ATLAS_W = 3072, ATLAS_H = 2304;// 4 x 3 emoji sheets of 768 px (6 x 6 cells of 128 px)
 static const uint32_t PALETTES[ 4 ][ 8 ] = {
 	{ 0xbc4855, 0x237f91, 0xca9340, 0x4e6fa9, 0xa34c79, 0x498b73, 0xba6741, 0x625d9b },// Classic
 	{ 0x242424, 0x9b762e, 0x393939, 0xbd984a, 0x161616, 0x856327, 0x414141, 0xd2ad62 },// Luxury
@@ -186,28 +309,37 @@ static const uint32_t DARK = 0xff18191f;
 
 enum
 {
+	// 1. list
 	P_PARTICIPANTS = 0,
 	P_TXTPATH,
-	P_FONTSIZE,
-	P_SPIN,
+	P_PHOTOS,
+	P_SOURCE,
+	// 2. control
+	P_SPINWHEEL,
+	P_RANDOMIZE,
 	P_RESET,
+	P_SHOWLIST,
+	// 3. options
+	P_REMOVEWINNER,
 	P_SHOWWINNER,
 	P_WINNERPOS,
 	P_CONFETTI,
-	P_REMOVEWINNER,
+	P_EMOJI,
+	P_SOUND,
+	P_VOLUME,
 	P_DURATION,
 	P_TURNS,
+	// 4. look
 	P_WHEELSIZE,
 	P_POSX,
 	P_POSY,
+	P_FONTSIZE,
 	P_PALETTE,
 	P_HUE,
 	P_BORDER,
 	P_BACKGROUND,
+	// 5. language
 	P_LANGUAGE,
-	P_MODE,
-	P_SOURCE,
-	P_PHOTOS,
 	P_COUNT
 };
 
@@ -727,6 +859,327 @@ struct Canvas
 };
 
 // ---------------------------------------------------------------------------------------------
+// List parsing. Accepts:
+//  * "Name One, Name Two; Name Three" (one line, separated by , or ;)
+//  * one name per line
+//  * rows copied from Google Sheets / Excel (cells separated by TAB), e.g. "1 <TAB> Olena <TAB> Shevchuk"
+//  * CSV files (cells separated by ; , or TAB)
+// Table rows: numbering cells are dropped, first + last name cells are joined, a "full name" cell that already
+// contains the other cells is used as is, and a header row (Name / Ім'я / Прізвище / ПІБ / №) is skipped.
+// ---------------------------------------------------------------------------------------------
+static std::string trimWs( const std::string& s )
+{
+	const char* ws = " \t\r\n\v\f\"";
+	size_t b = s.find_first_not_of( ws ), e = s.find_last_not_of( ws );
+	return b == std::string::npos ? std::string() : s.substr( b, e - b + 1 );
+}
+static bool isNumberCell( const std::string& c )
+{
+	if( c.empty() ) return true;
+	for( char ch : c )
+		if( !( ( ch >= '0' && ch <= '9' ) || ch == '.' || ch == ')' || ch == '#' || ch == '-' ) ) return false;
+	return true;
+}
+static std::string lowerAscii( std::string s )
+{
+	for( auto& c : s ) c = (char)tolower( (unsigned char)c );
+	return s;
+}
+static bool isHeaderRow( const std::vector< std::string >& cells )
+{
+	static const char* words[] = { "name", "first name", "last name", "full name", "surname", "participant", "participants",
+	                               u8"ім'я", u8"імя", u8"ім’я", u8"прізвище", u8"повне ім'я", u8"повне ім’я", u8"піб", u8"учасник", u8"учасники",
+	                               u8"имя", u8"фамилия", u8"фио", "№", "#", "no", "n" };
+	int hits = 0;
+	for( auto& c : cells )
+	{
+		std::string l = lowerAscii( c );
+		// lower-case the Cyrillic capitals we care about (UTF-8, 2 bytes)
+		std::string o;
+		U32 cp = utf8Decode( l );
+		for( uint32_t ch : cp )
+		{
+			ch = lowerCp( ch );
+			if( ch < 0x80 ) o += (char)ch;
+			else if( ch < 0x800 ) { o += (char)( 0xC0 | ( ch >> 6 ) ); o += (char)( 0x80 | ( ch & 0x3F ) ); }
+			else { o += (char)( 0xE0 | ( ch >> 12 ) ); o += (char)( 0x80 | ( ( ch >> 6 ) & 0x3F ) ); o += (char)( 0x80 | ( ch & 0x3F ) ); }
+		}
+		for( const char* w : words )
+			if( o == w ) { hits++; break; }
+	}
+	return hits > 0 && hits * 2 >= (int)cells.size();
+}
+static std::string joinCells( const std::vector< std::string >& in )
+{
+	std::vector< std::string > cells;
+	for( auto& c : in )
+	{
+		std::string t = trimWs( c );
+		if( !isNumberCell( t ) ) cells.push_back( t );
+	}
+	if( cells.empty() ) return std::string();
+	if( cells.size() == 1 ) return cells[ 0 ];
+	// a cell that already holds all the others ("Olena Shevchuk" next to "Olena", "Shevchuk") wins
+	for( auto& big : cells )
+	{
+		bool all = true;
+		for( auto& c : cells )
+			if( &c != &big && big.find( c ) == std::string::npos ) { all = false; break; }
+		if( all ) return big;
+	}
+	std::string out;
+	for( auto& c : cells ) { if( !out.empty() ) out += ' '; out += c; }
+	return out;
+}
+// UTF-8 encode one code point
+static void putUtf8( std::string& o, uint32_t ch )
+{
+	if( ch < 0x80 ) o += (char)ch;
+	else if( ch < 0x800 ) { o += (char)( 0xC0 | ( ch >> 6 ) ); o += (char)( 0x80 | ( ch & 0x3F ) ); }
+	else if( ch < 0x10000 ) { o += (char)( 0xE0 | ( ch >> 12 ) ); o += (char)( 0x80 | ( ( ch >> 6 ) & 0x3F ) ); o += (char)( 0x80 | ( ch & 0x3F ) ); }
+	else { o += (char)( 0xF0 | ( ch >> 18 ) ); o += (char)( 0x80 | ( ( ch >> 12 ) & 0x3F ) ); o += (char)( 0x80 | ( ( ch >> 6 ) & 0x3F ) ); o += (char)( 0x80 | ( ch & 0x3F ) ); }
+}
+static bool isUpperCp( uint32_t c ) { return lowerCp( c ) != c; }
+static bool isLowerCp( uint32_t c ) { return ( c >= 'a' && c <= 'z' ) || ( c >= 0x430 && c <= 0x45F ) || c == 0x491; }
+
+// A table pasted into Resolume's one-line text field arrives flattened: rows joined by spaces and the
+// TAB between first and last name removed ("МихайлоЯковенко ВеронікаСеменюк"), or, for a single
+// "full name" column, "Олександр Коваленко Марія Бондаренко". Recover the people from that.
+static bool unflattenPasted( const std::string& line, std::vector< std::string >& out )
+{
+	std::vector< U32 > tok;
+	{
+		U32 all = utf8Decode( line ), cur;
+		for( uint32_t c : all )
+		{
+			if( c == ' ' || c == 0xA0 ) { if( !cur.empty() ) tok.push_back( cur ); cur.clear(); }
+			else cur.push_back( c );
+		}
+		if( !cur.empty() ) tok.push_back( cur );
+	}
+	// drop row numbers ("1", "2", ...)
+	std::vector< U32 > t;
+	for( auto& w : tok )
+	{
+		bool num = true;
+		for( uint32_t c : w ) if( !( c >= '0' && c <= '9' ) && c != '.' && c != ')' ) { num = false; break; }
+		if( !num ) t.push_back( w );
+	}
+	if( t.size() < 2 ) return false;
+	auto camelSplit = []( const U32& w ) {// "МихайлоЯковенко" -> "Михайло Яковенко"
+		std::string o;
+		for( size_t i = 0; i < w.size(); i++ )
+		{
+			if( i > 0 && isUpperCp( w[ i ] ) && isLowerCp( w[ i - 1 ] ) ) o += ' ';
+			putUtf8( o, w[ i ] );
+		}
+		return o;
+	};
+	size_t camel = 0;
+	for( auto& w : t )
+		for( size_t i = 1; i < w.size(); i++ )
+			if( isUpperCp( w[ i ] ) && isLowerCp( w[ i - 1 ] ) ) { camel++; break; }
+	if( camel * 2 >= t.size() )
+	{
+		for( auto& w : t )
+		{
+			std::string p = camelSplit( w );
+			// skip a flattened header row: "№", "Ім'яПрізвище", "Повне ім'я", ...
+			std::vector< std::string > words;
+			{
+				std::string cur;
+				for( char c : p ) { if( c == ' ' ) { if( !cur.empty() ) words.push_back( cur ); cur.clear(); } else cur += c; }
+				if( !cur.empty() ) words.push_back( cur );
+			}
+			if( p == "#" || p == u8"№" || isHeaderRow( words ) ) continue;
+			out.push_back( p );
+		}
+		return !out.empty();
+	}
+	// "First Last First Last ...": all words capitalised, an even number of them (4+) -> pairs
+	bool allCap = true;
+	for( auto& w : t ) if( w.empty() || !isUpperCp( w[ 0 ] ) ) { allCap = false; break; }
+	if( allCap && t.size() >= 4 && t.size() % 2 == 0 )
+	{
+		for( size_t i = 0; i + 1 < t.size(); i += 2 )
+		{
+			std::string o;
+			for( uint32_t c : t[ i ] ) putUtf8( o, c );
+			o += ' ';
+			for( uint32_t c : t[ i + 1 ] ) putUtf8( o, c );
+			out.push_back( o );
+		}
+		return true;
+	}
+	return false;
+}
+
+// position (in bytes) where "...коваленкоМарія" switches from a lower-case to an upper-case letter (last one), or npos
+static size_t lastCamelBreak( const std::string& t )
+{
+	U32 u = utf8Decode( t );
+	size_t pos = std::string::npos, bytes = 0;
+	std::string acc;
+	for( size_t i = 0; i < u.size(); i++ )
+	{
+		if( i > 0 && isUpperCp( u[ i ] ) && isLowerCp( u[ i - 1 ] ) ) pos = acc.size();
+		putUtf8( acc, u[ i ] );
+	}
+	(void)bytes;
+	return pos;
+}
+// One line with TABs = a table whose line breaks became spaces ("A<TAB>B C<TAB>D E<TAB>F") or vanished.
+// Split by TAB: every (k-1)-th cell holds "<last cell of a row> <first cell of the next row>".
+// Find the column count k for which all those cells contain a space and split them at the last space.
+static bool rebuildRows( const std::string& line, std::vector< std::vector< std::string > >& rows )
+{
+	std::vector< std::string > c;
+	{
+		std::string cur;
+		for( char ch : line ) { if( ch == '\t' ) { c.push_back( cur ); cur.clear(); } else cur.push_back( ch ); }
+		c.push_back( cur );
+	}
+	const size_t n = c.size();
+	if( n < 3 ) return false;
+	for( size_t k = 2; k <= 8; k++ )
+	{
+		if( ( n - 1 ) % ( k - 1 ) != 0 ) continue;
+		bool ok = true;
+		for( size_t j = k - 1; j < n - 1; j += k - 1 )
+		{
+			std::string t = trimWs( c[ j ] );
+			if( t.find( ' ' ) == std::string::npos && lastCamelBreak( t ) == std::string::npos ) { ok = false; break; }
+		}
+		if( !ok ) continue;
+		rows.clear();
+		std::vector< std::string > row;
+		for( size_t j = 0; j < n; j++ )
+		{
+			bool merged = j > 0 && j < n - 1 && j % ( k - 1 ) == 0;
+			if( merged )
+			{
+				std::string t = trimWs( c[ j ] );
+				size_t sp = t.find_last_of( ' ' ), cut, next;
+				if( sp != std::string::npos ) { cut = sp; next = sp + 1; }
+				else { cut = lastCamelBreak( t ); next = cut; }
+				row.push_back( t.substr( 0, cut ) );
+				rows.push_back( row );
+				row.clear();
+				row.push_back( t.substr( next ) );
+			}
+			else row.push_back( c[ j ] );
+		}
+		rows.push_back( row );
+		return rows.size() >= 2;
+	}
+	return false;
+}
+
+static std::vector< std::string > parseNameList( std::string text, bool csv )
+{
+	std::vector< std::string > names;
+	// any line-break-like character becomes '\n' (some hosts turn pasted line breaks into other codes)
+	{
+		U32 all = utf8Decode( text );
+		std::string o;
+		for( uint32_t c : all )
+		{
+			if( c == '\r' || c == 0x2028 || c == 0x2029 || c == 0x85 || c == 0x0B || c == 0x0C || ( c < 0x20 && c != '\t' && c != '\n' ) ) c = '\n';
+			putUtf8( o, c );
+		}
+		text = o;
+	}
+	{
+		std::string t = trimWs( text );
+		if( !csv && !t.empty() && t.find_first_of( ",;\n\t" ) == std::string::npos )
+		{
+			std::vector< std::string > un;
+			if( unflattenPasted( t, un ) ) return un;
+		}
+	}
+	{
+		std::string t = trimWs( text );
+		std::vector< std::vector< std::string > > rows;
+		if( !csv && t.find( '\n' ) == std::string::npos && t.find( '\t' ) != std::string::npos && rebuildRows( t, rows ) )
+		{
+			bool first = true;
+			for( auto& r : rows )
+			{
+				if( first && isHeaderRow( r ) ) { first = false; continue; }
+				first = false;
+				std::string nm = joinCells( r );
+				if( !nm.empty() ) names.push_back( nm );
+			}
+			return names;
+		}
+	}
+	bool table = csv || text.find( '\t' ) != std::string::npos;
+	std::vector< std::string > lines;
+	{
+		std::string cur;
+		for( char c : text ) { if( c == '\n' ) { lines.push_back( cur ); cur.clear(); } else cur.push_back( c ); }
+		lines.push_back( cur );
+	}
+	bool first = true;
+	for( auto& line : lines )
+	{
+		if( trimWs( line ).empty() ) continue;
+		if( table )
+		{
+			std::vector< std::string > cells;
+			std::string cur;
+			for( char c : line )
+			{
+				bool sepc = c == '\t' || ( csv && ( c == ';' || c == ',' ) );
+				if( sepc ) { cells.push_back( cur ); cur.clear(); } else cur.push_back( c );
+			}
+			cells.push_back( cur );
+			if( first && isHeaderRow( cells ) ) { first = false; continue; }
+			first = false;
+			std::string n = joinCells( cells );
+			if( !n.empty() ) names.push_back( n );
+		}
+		else
+		{
+			std::string cur;
+			auto flush = [&]() { std::string t = trimWs( cur ); if( !t.empty() && !isNumberCell( t ) ) names.push_back( t ); cur.clear(); };
+			for( char c : line ) { if( c == ',' || c == ';' ) flush(); else cur.push_back( c ); }
+			flush();
+		}
+	}
+	// "1. Olena" / "1) Olena" numbering in plain lists
+	for( auto& n : names )
+	{
+		size_t i = 0;
+		while( i < n.size() && n[ i ] >= '0' && n[ i ] <= '9' ) i++;
+		if( i > 0 && i < n.size() && ( n[ i ] == '.' || n[ i ] == ')' ) ) n = trimWs( n.substr( i + 1 ) );
+	}
+	return names;
+}
+
+// emoji sheets -> one premultiplied BGRA atlas
+static void buildEmojiAtlas( std::vector< uint32_t >& atlas )
+{
+	atlas.assign( (size_t)ATLAS_W * ATLAS_H, 0u );
+	for( int e = 0; e < EMOJI_COUNT; e++ )
+	{
+		int w, h, ch;
+		unsigned char* p = stbi_load_from_memory( EMOJI_SHEETS[ e ].png, (int)EMOJI_SHEETS[ e ].size, &w, &h, &ch, 4 );
+		if( !p ) continue;
+		int ox = ( e % 4 ) * 768, oy = ( e / 4 ) * 768;
+		for( int y = 0; y < h && y < 768; y++ )
+			for( int x = 0; x < w && x < 768; x++ )
+			{
+				const unsigned char* q = p + ( (size_t)y * w + x ) * 4;
+				unsigned a = q[ 3 ];
+				unsigned r = q[ 0 ] * a / 255, g = q[ 1 ] * a / 255, b = q[ 2 ] * a / 255;
+				atlas[ (size_t)( oy + y ) * ATLAS_W + ox + x ] = ( a << 24 ) | ( r << 16 ) | ( g << 8 ) | b;
+			}
+		stbi_image_free( p );
+	}
+}
+
+// ---------------------------------------------------------------------------------------------
 // Plugin
 // ---------------------------------------------------------------------------------------------
 struct Entry
@@ -735,10 +1188,10 @@ struct Entry
 	std::shared_ptr< Image > photo;
 };
 
-class WheelOfFortune : public CFFGLPlugin
+class WheelOfFortune : public PluginBase
 {
 public:
-	WheelOfFortune() : canvas( TEX ), card( CARD )
+	WheelOfFortune() : canvas( TEX ), card( CARD ), list( CARD )
 	{
 		SetMinInputs( 0 );
 		SetMaxInputs( 0 );
@@ -746,65 +1199,107 @@ public:
 		vals[ P_FONTSIZE ] = 0.5f; vals[ P_SHOWWINNER ] = 1.f; vals[ P_WINNERPOS ] = 0.f; vals[ P_CONFETTI ] = 1.f;
 		vals[ P_REMOVEWINNER ] = 0.f; vals[ P_DURATION ] = 7.f; vals[ P_TURNS ] = 6.f; vals[ P_WHEELSIZE ] = 0.72f;
 		vals[ P_POSX ] = 0.5f; vals[ P_POSY ] = 0.5f; vals[ P_PALETTE ] = 0.f; vals[ P_HUE ] = 0.f;
-		vals[ P_BORDER ] = 0.2f; vals[ P_BACKGROUND ] = 0.f; vals[ P_LANGUAGE ] = 0.f; vals[ P_MODE ] = 0.f; vals[ P_SOURCE ] = 0.f;
+		vals[ P_BORDER ] = 0.2f; vals[ P_BACKGROUND ] = 0.f; vals[ P_LANGUAGE ] = 0.f; vals[ P_SOURCE ] = 0.f; vals[ P_SHOWLIST ] = 0.f; vals[ P_EMOJI ] = 1.f; vals[ P_SOUND ] = 0.f; vals[ P_VOLUME ] = 0.7f;
 		participantsText = "Oleksandr, Mariia, Dmytro, Anna, Serhii, Olha, Andrii, Olena";
 
+		// 1. List
 		SetParamInfo( P_PARTICIPANTS, "Participants", FF_TYPE_TEXT, participantsText.c_str() );
-		SetFileParamInfo( P_TXTPATH, "TXT Path", { "txt" }, "" );
-		SetParamInfo( P_FONTSIZE, "Font Size", FF_TYPE_STANDARD, 0.5f );
-		SetParamInfo( P_SPIN, "Spin", FF_TYPE_EVENT, false );
+#ifdef FFGL16
+		// FFGL 1.6 (Resolume 6): no file pickers, option lists, ranges or groups
+		SetParamInfo( P_TXTPATH, "TXT Path", FF_TYPE_TEXT, "" );
+		SetParamInfo( P_PHOTOS, "Photo Folder", FF_TYPE_TEXT, "" );
+#else
+		SetFileParamInfo( P_TXTPATH, "TXT Path", { "txt", "csv" }, "" );
+		SetFileParamInfo( P_PHOTOS, "Photo Folder", { "jpg", "jpeg", "png" }, "" );
+#endif
+		SetParamInfo( P_SOURCE, "Photos As List", FF_TYPE_BOOLEAN, false );
+		// 2. Control
+		SetParamInfo( P_SPINWHEEL, "Spin Wheel", FF_TYPE_EVENT, false );
+		SetParamInfo( P_RANDOMIZE, "Randomize", FF_TYPE_EVENT, false );
 		SetParamInfo( P_RESET, "Reset", FF_TYPE_EVENT, false );
+		SetParamInfo( P_SHOWLIST, "Winners List", FF_TYPE_BOOLEAN, false );
+		// 3. Options
+		SetParamInfo( P_REMOVEWINNER, "No Repeats", FF_TYPE_BOOLEAN, false );
 		SetParamInfo( P_SHOWWINNER, "Show Winner", FF_TYPE_BOOLEAN, true );
-		SetOptionParamInfo( P_WINNERPOS, "Winner Position", 2, 0.f );
-		SetParamElementInfo( P_WINNERPOS, 0, "Bottom", 0.f );
-		SetParamElementInfo( P_WINNERPOS, 1, "Top", 1.f );
+		SetParamInfo( P_WINNERPOS, "Banner On Top", FF_TYPE_BOOLEAN, false );
 		SetParamInfo( P_CONFETTI, "Confetti", FF_TYPE_BOOLEAN, true );
-		SetParamInfo( P_REMOVEWINNER, "Remove Winner", FF_TYPE_BOOLEAN, false );
-		SetParamInfo( P_DURATION, "Duration (s)", FF_TYPE_STANDARD, 7.f );
+		SetParamInfo( P_EMOJI, "Emoji", FF_TYPE_BOOLEAN, true );
+		SetParamInfo( P_SOUND, "Sound", FF_TYPE_BOOLEAN, false );// off by default
+		SetParamInfo( P_VOLUME, "Volume", FF_TYPE_STANDARD, 0.7f );
+#ifdef FFGL16
+		SetParamInfo( P_DURATION, "Duration", FF_TYPE_STANDARD, realToHost( P_DURATION, 7.f ) );
+		SetParamInfo( P_TURNS, "Speed", FF_TYPE_STANDARD, realToHost( P_TURNS, 6.f ) );
+#else
+		SetParamInfo( P_DURATION, "Duration", FF_TYPE_STANDARD, 7.f );
 		SetParamRange( P_DURATION, 2.f, 20.f );
-		SetParamInfo( P_TURNS, "Turns", FF_TYPE_INTEGER, 6.f );
+		SetParamInfo( P_TURNS, "Speed", FF_TYPE_INTEGER, 6.f );
 		SetParamRange( P_TURNS, 2.f, 12.f );
-		SetParamInfo( P_WHEELSIZE, "Wheel Size", FF_TYPE_STANDARD, 0.72f );
+#endif
+		// 4. Look
+		SetParamInfo( P_WHEELSIZE, "Size", FF_TYPE_STANDARD, 0.72f );
 		SetParamInfo( P_POSX, "Position X", FF_TYPE_STANDARD, 0.5f );
 		SetParamInfo( P_POSY, "Position Y", FF_TYPE_STANDARD, 0.5f );
-		SetOptionParamInfo( P_PALETTE, "Palette", 4, 0.f );
-		SetParamElementInfo( P_PALETTE, 0, "Classic", 0.f );
-		SetParamElementInfo( P_PALETTE, 1, "Luxury", 1.f );
-		SetParamElementInfo( P_PALETTE, 2, "Mono", 2.f );
-		SetParamElementInfo( P_PALETTE, 3, "Bright", 3.f );
+		SetParamInfo( P_FONTSIZE, "Font Size", FF_TYPE_STANDARD, 0.5f );
+#ifdef FFGL16
+		SetParamInfo( P_PALETTE, "Palette", FF_TYPE_STANDARD, 0.f );
+#else
+		addChoice( P_PALETTE, "Palette", { "Classic", "Luxury", "Mono", "Bright" }, "Palette" );
+#endif
 		SetParamInfo( P_HUE, "Hue Shift", FF_TYPE_STANDARD, 0.f );
-		SetParamInfo( P_BORDER, "Sector Border", FF_TYPE_STANDARD, 0.2f );
+		SetParamInfo( P_BORDER, "Sector Lines", FF_TYPE_STANDARD, 0.2f );
 		SetParamInfo( P_BACKGROUND, "Background", FF_TYPE_STANDARD, 0.f );
-		SetOptionParamInfo( P_LANGUAGE, "Language", 2, 0.f );
-		SetParamElementInfo( P_LANGUAGE, 0, "Ukrainian", 0.f );
-		SetParamElementInfo( P_LANGUAGE, 1, "English", 1.f );
-		SetOptionParamInfo( P_MODE, "Mode", 2, 0.f );
-		SetParamElementInfo( P_MODE, 0, "Wheel", 0.f );
-		SetParamElementInfo( P_MODE, 1, "Randomizer", 1.f );
-		SetOptionParamInfo( P_SOURCE, "List Source", 2, 0.f );
-		SetParamElementInfo( P_SOURCE, 0, "Names", 0.f );
-		SetParamElementInfo( P_SOURCE, 1, "Photos", 1.f );
-		SetFileParamInfo( P_PHOTOS, "Photo Folder", { "jpg", "jpeg", "png" }, "" );
+		// 5. Language (last)
+#ifdef FFGL16
+		SetParamInfo( P_LANGUAGE, "Language", FF_TYPE_STANDARD, 0.f );// slider: left half Ukrainian, right half English
+#else
+		addChoice( P_LANGUAGE, "Language", { "Ukrainian", "English" }, "Language" );
+		for( unsigned i : { P_PARTICIPANTS, P_TXTPATH, P_PHOTOS, P_SOURCE } ) SetParamGroup( i, "1. List" );
+		for( unsigned i : { P_SPINWHEEL, P_RANDOMIZE, P_RESET, P_SHOWLIST } ) SetParamGroup( i, "2. Control" );
+		for( unsigned i : { P_REMOVEWINNER, P_SHOWWINNER, P_WINNERPOS, P_CONFETTI, P_EMOJI, P_SOUND, P_VOLUME, P_DURATION, P_TURNS } ) SetParamGroup( i, "3. Options" );
+		for( unsigned i : { P_WHEELSIZE, P_POSX, P_POSY, P_FONTSIZE, P_PALETTE, P_HUE, P_BORDER, P_BACKGROUND } ) SetParamGroup( i, "4. Look" );
+		SetParamGroup( P_LANGUAGE, "5. Language" );
+#endif
+
+		// default folder: Documents/LuckySpin (participants.txt + Photos/)
+		homeDir = luckyDir();
+		ensureLuckyDir();
 
 		rng.seed( std::random_device{}() );
+		sfx::Engine::get().addUser();
 	}
 
-	~WheelOfFortune() override {}
+	~WheelOfFortune() override
+	{
+		sfx::Mixer::get().removeOwner( this );
+		sfx::Engine::get().removeUser();
+	}
 
 	FFResult InitGL( const FFGLViewportStruct* vp ) override
 	{
-		currentViewport = *vp;
+		vpW = (float)vp->width;
+		vpH = (float)vp->height;
 		if( !buildGL() ) { DeInitGL(); return FF_FAIL; }
 		wheelDirty = overlayDirty = cardDirty = true;
 		return FF_SUCCESS;
 	}
 
+#ifndef FFGL16
+	FFResult Resize( const FFGLViewportStruct* vp ) override
+	{
+		vpW = (float)vp->width;
+		vpH = (float)vp->height;
+		return FF_SUCCESS;
+	}
+#endif
+
 	FFResult DeInitGL() override
 	{
-		if( tex[ 0 ] || tex[ 1 ] || tex[ 2 ] ) glDeleteTextures( 3, tex );
-		tex[ 0 ] = tex[ 1 ] = tex[ 2 ] = 0;
+		if( tex[ 0 ] || tex[ 1 ] || tex[ 2 ] || tex[ 3 ] || tex[ 4 ] ) glDeleteTextures( 5, tex );
+		tex[ 0 ] = tex[ 1 ] = tex[ 2 ] = tex[ 3 ] = tex[ 4 ] = 0;
 		if( vbo ) glDeleteBuffers( 1, &vbo );
+#ifndef FFGL16
 		if( vao ) glDeleteVertexArrays( 1, &vao );
+#endif
 		if( prog ) glDeleteProgram( prog );
 		vbo = vao = prog = 0;
 		return FF_SUCCESS;
@@ -821,15 +1316,17 @@ public:
 		if( !rnd && wheelDirty ) { drawWheel(); upload( 0, canvas ); wheelDirty = false; }
 		if( !rnd && overlayDirty ) { drawOverlay(); upload( 1, canvas ); overlayDirty = false; }
 		if( rnd && cardDirty ) { drawCard(); upload( 2, card ); cardDirty = false; }
+		const float la = listAlphaAt( now );
+		if( listDirty && ( la > 0.f || vals[ P_SHOWLIST ] > 0.5f ) ) { drawList(); upload( 3, list ); listDirty = false; }
 
-		float w = (float)currentViewport.width, h = (float)currentViewport.height;
+		float w = vpW, h = vpH;
 		if( w <= 0 ) w = 1920;
 		if( h <= 0 ) h = 1080;
 		float m = std::max( std::min( w, h ), 1.f );
 		const float s = sizeFactor();
 
 		glUseProgram( prog );
-		for( int i = 0; i < 3; i++ )
+		for( int i = 0; i < 5; i++ )
 		{
 			glActiveTexture( GL_TEXTURE0 + i );
 			glBindTexture( GL_TEXTURE_2D, tex[ i ] );
@@ -837,12 +1334,23 @@ public:
 		glUniform1i( uWheel, 0 );
 		glUniform1i( uOverlay, 1 );
 		glUniform1i( uCard, 2 );
+		glUniform1i( uList, 3 );
+		glUniform1f( uListAlpha, la );
+		glUniform1i( uEmo, 4 );
+		{
+			float A[ 32 ] = { 0 }, B[ 32 ] = { 0 }, Cc[ 32 ] = { 0 };
+			int n = buildSprites( now, A, B, Cc );
+			glUniform1i( uSprN, n );
+			glUniform4fv( uSprA, 8, A );
+			glUniform4fv( uSprB, 8, B );
+			glUniform4fv( uSprC, 8, Cc );
+		}
 		glUniform2f( uAspect, w / m, h / m );
 		glUniform2f( uPos, vals[ P_POSX ], vals[ P_POSY ] );
 		glUniform1f( uScale, 1.8f );
 		glUniform1f( uAngle, (float)angle );
 		glUniform1f( uBg, vals[ P_BACKGROUND ] );
-		glUniform1f( uCelebrate, ( !spinning && winner >= 0 ) ? vals[ P_CONFETTI ] : 0.f );
+		glUniform1f( uCelebrate, ( !spinning && !freshView && winner >= 0 ) ? vals[ P_CONFETTI ] : 0.f );
 		glUniform1f( uElapsed, (float)( now - celebrateStart ) );
 		glUniform1i( uMode, rnd ? 1 : 0 );
 		glUniform1f( uCardSize, s * 0.78f );
@@ -853,11 +1361,23 @@ public:
 		glUniform3f( uRayA, ra[ 0 ], ra[ 1 ], ra[ 2 ] );
 		glUniform3f( uRayB, rb[ 0 ], rb[ 1 ], rb[ 2 ] );
 
+#ifdef FFGL16
+		static const float quad[] = { -1, -1, 0, 0, 1, -1, 1, 0, -1, 1, 0, 1, 1, 1, 1, 1 };
+		glBindBuffer( GL_ARRAY_BUFFER, 0 );
+		glEnableVertexAttribArray( 0 );
+		glVertexAttribPointer( 0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof( float ), quad );
+		glEnableVertexAttribArray( 1 );
+		glVertexAttribPointer( 1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof( float ), quad + 2 );
+		glDrawArrays( GL_TRIANGLE_STRIP, 0, 4 );
+		glDisableVertexAttribArray( 0 );
+		glDisableVertexAttribArray( 1 );
+#else
 		glBindVertexArray( vao );
 		glDrawArrays( GL_TRIANGLE_STRIP, 0, 4 );
 		glBindVertexArray( 0 );
+#endif
 
-		for( int i = 2; i >= 0; i-- )
+		for( int i = 4; i >= 0; i-- )
 		{
 			glActiveTexture( GL_TEXTURE0 + i );
 			glBindTexture( GL_TEXTURE_2D, 0 );
@@ -869,19 +1389,67 @@ public:
 	FFResult SetFloatParameter( unsigned int index, float value ) override
 	{
 		std::lock_guard< std::mutex > lock( mtx );
-		if( index < 2 || index >= P_COUNT || index == P_PHOTOS ) return FF_FAIL;
-		if( index == P_SPIN ) { if( value > 0.5f ) spinRequested = true; return FF_SUCCESS; }
-		if( index == P_RESET ) { if( value > 0.5f ) resetRequested = true; return FF_SUCCESS; }
+		if( index >= P_COUNT || isTextParam( index ) ) return FF_FAIL;
+		if( index == P_SPINWHEEL || index == P_RANDOMIZE )
+		{
+			if( pressed( index, value ) )
+			{
+				// 1st press of the other view's button: switch to that view (idle, with its title);
+				// press it again to start the draw. A press during a running draw is ignored.
+				if( !spinning && !spinRequested )
+				{
+					bool r = index == P_RANDOMIZE;
+					if( modeRandom != r )
+					{
+						modeRandom = r;
+						freshView  = true;
+						if( soundOn() ) sfx::Mixer::get().play( sfx::Bank::get().viewSwitch, 0.6f );
+						wheelDirty = overlayDirty = cardDirty = true;
+					}
+					else spinRequested = true;
+				}
+			}
+			return FF_SUCCESS;
+		}
+		if( index == P_SHOWLIST )
+		{
+			bool on = value > 0.5f;
+			if( on != ( vals[ P_SHOWLIST ] > 0.5f ) ) { vals[ P_SHOWLIST ] = on ? 1.f : 0.f; listToggle = nowSec(); listDirty = true; if( on ) freshView = false; }
+			return FF_SUCCESS;
+		}
+
+		if( index == P_RESET ) { if( pressed( index, value ) ) resetRequested = true; return FF_SUCCESS; }
 		if( std::isnan( value ) || std::isinf( value ) ) return FF_FAIL;
+		value = hostToReal( index, value );
+		{
+			// hosts (Resolume) re-send every value each frame: do nothing unless it really changed,
+			// otherwise the wheel / card / list would be redrawn and re-uploaded on every frame
+			float nv;
+			switch( index )
+			{
+			case P_DURATION: nv = std::round( std::clamp( value, 2.f, 20.f ) * 1000.f ) / 1000.f; break;
+			case P_TURNS: nv = std::round( std::clamp( value, 2.f, 12.f ) ); break;
+			case P_PALETTE: nv = std::round( std::clamp( value, 0.f, 3.f ) ); break;
+			case P_WINNERPOS: case P_LANGUAGE: case P_EMOJI: case P_SOUND: case P_SOURCE:
+				nv = std::round( std::clamp( value, 0.f, 1.f ) ); break;
+			default: nv = std::round( std::clamp( value, 0.f, 1.f ) * 1000.f ) / 1000.f; break;
+			}
+			if( nv == vals[ index ] ) return FF_SUCCESS;
+		}
 		switch( index )
 		{
 		case P_DURATION: vals[ index ] = std::round( std::clamp( value, 2.f, 20.f ) * 1000.f ) / 1000.f; break;
 		case P_TURNS: vals[ index ] = std::round( std::clamp( value, 2.f, 12.f ) ); break;
 		case P_WINNERPOS:
 		case P_LANGUAGE:
-		case P_MODE:
+		case P_EMOJI:
 			vals[ index ] = std::round( std::clamp( value, 0.f, 1.f ) );
-			overlayDirty = cardDirty = wheelDirty = true;
+			overlayDirty = cardDirty = wheelDirty = listDirty = true;
+			break;
+		case P_SOUND:
+			vals[ index ] = std::round( std::clamp( value, 0.f, 1.f ) );
+			if( vals[ index ] > 0.5f ) sfx::Engine::get().ensureOpen();
+			else sfx::Mixer::get().setRoll( this, 0.f, 14.f );
 			break;
 		case P_SOURCE:
 		{
@@ -906,9 +1474,9 @@ public:
 	float GetFloatParameter( unsigned int index ) override
 	{
 		std::lock_guard< std::mutex > lock( mtx );
-		if( index < 2 || index >= P_COUNT || index == P_PHOTOS ) return 0.f;
-		if( index == P_SPIN || index == P_RESET ) return 0.f;
-		return vals[ index ];
+		if( index >= P_COUNT || isTextParam( index ) ) return 0.f;
+		if( index == P_RESET || index == P_SPINWHEEL || index == P_RANDOMIZE ) return 0.f;
+		return realToHost( index, vals[ index ] );
 	}
 
 	FFResult SetTextParameter( unsigned int index, const char* value ) override
@@ -917,17 +1485,19 @@ public:
 		std::string v = value ? value : "";
 		if( index == P_PARTICIPANTS )
 		{
-			if( v != participantsText || useFile ) { participantsText = v; useFile = false; participantsChanged = true; }
+			if( v != participantsText || useFile ) { participantsText = v; useFile = false; useDefaultFile = false; participantsChanged = true; }
 			return FF_SUCCESS;
 		}
 		if( index == P_TXTPATH )
 		{
+			v = cleanPath( v );
 			bool nf = !v.empty();
 			if( v != txtPath || nf != useFile ) { txtPath = v; useFile = nf; participantsChanged = true; }
 			return FF_SUCCESS;
 		}
 		if( index == P_PHOTOS )
 		{
+			v = cleanPath( v );
 			if( v != photoPath ) { photoPath = v; participantsChanged = true; }
 			return FF_SUCCESS;
 		}
@@ -947,11 +1517,20 @@ public:
 
 	char* GetParameterDisplay( unsigned int index ) override
 	{
-		if( index == P_PARTICIPANTS || index == P_TXTPATH || index == P_PHOTOS ) return GetTextParameter( index );
+		if( isTextParam( index ) ) return GetTextParameter( index );
 		static thread_local char d[ 32 ];
-		float v = GetFloatParameter( index );
+		float v;
+		{
+			std::lock_guard< std::mutex > lock( mtx );
+			v = index < P_COUNT ? vals[ index ] : 0.f;
+		}
+		if( index == P_RESET || index == P_SPINWHEEL || index == P_RANDOMIZE ) return const_cast< char* >( "" );
+		if( index == P_WINNERPOS || index == P_SOURCE || index == P_EMOJI || index == P_SOUND ) return const_cast< char* >( v > 0.5f ? "On" : "Off" );
+		if( index == P_PALETTE ) { static const char* n[] = { "Classic", "Luxury", "Mono", "Bright" }; return const_cast< char* >( n[ std::clamp( (int)v, 0, 3 ) ] ); }
+		if( index == P_DURATION ) { snprintf( d, sizeof d, "%.1f s", v ); return d; }
+		if( index == P_TURNS ) { snprintf( d, sizeof d, "%.0f", v ); return d; }
+		if( index == P_REMOVEWINNER || index == P_CONFETTI || index == P_SHOWWINNER || index == P_SHOWLIST ) return const_cast< char* >( v > 0.5f ? "On" : "Off" );
 		if( index == P_LANGUAGE ) return const_cast< char* >( v > 0.5f ? "English" : "Ukrainian" );
-		if( index == P_MODE ) return const_cast< char* >( v > 0.5f ? "Randomizer" : "Wheel" );
 		if( index == P_SOURCE ) return const_cast< char* >( v > 0.5f ? "Photos" : "Names" );
 		if( index == P_TURNS || index == P_PALETTE || index == P_WINNERPOS ) snprintf( d, sizeof d, "%.0f", v );
 		else snprintf( d, sizeof d, "%.3f", v );
@@ -963,6 +1542,24 @@ public:
 	void testStep( double now ) { update( now ); }
 	void testWheel( std::vector< uint32_t >& w, std::vector< uint32_t >& o ) { drawWheel(); w = canvas.px; drawOverlay(); o = canvas.px; }
 	void testCard( std::vector< uint32_t >& c ) { drawCard(); c = card.px; }
+	void testList( std::vector< uint32_t >& c ) { drawList(); c = list.px; }
+	float tListAlpha( double now ) const { return listAlphaAt( now ); }
+	int tShuffleIdx() const { return shuffleIdx; }
+	static bool isTextParamPublic( unsigned i ) { return isTextParam( i ); }
+	// what ProcessOpenGL would redraw this frame (CPU part only)
+	int tFrameRedraw( std::vector< uint32_t >& a, std::vector< uint32_t >& b, std::vector< uint32_t >& c )
+	{
+		int n = 0;
+		const bool rnd = randomizer();
+		if( !rnd && wheelDirty ) { drawWheel(); wheelDirty = false; n++; }
+		if( !rnd && overlayDirty ) { drawOverlay(); overlayDirty = false; n++; }
+		if( rnd && cardDirty ) { drawCard(); cardDirty = false; n++; }
+		if( listDirty && ( listAlphaAt( 0 ) > 0.f || vals[ P_SHOWLIST ] > 0.5f ) ) { drawList(); listDirty = false; n++; }
+		return n;
+	}
+	int tSprites( double now, float* A, float* B, float* C ) { return buildSprites( now, A, B, C ); }
+	bool tRandom() const { return modeRandom; }
+	int tLastShown() const { return shuffleSeq.empty() ? -1 : shuffleSeq[ std::max( 0, shuffleIdx ) ]; }
 	double tAngle() const { return angle; } int tWinner() const { return winner; } bool tSpinning() const { return spinning; }
 	size_t tCount() const { return entries.size(); } float tPulse( double now ) const { return pulseAmount( now ); }
 	float tCardSize() const { return sizeFactor() * 0.78f; }
@@ -970,13 +1567,99 @@ public:
 #endif
 
 private:
+	// ---- parameter helpers (FFGL 1.6 has only 0..1 sliders) ----
+	// Resolume 7: drop-down list; Resolume 6: a checkbox (two choices)
+	void addChoice( unsigned idx, const char* name, std::vector< const char* > items, const char* name6 )
+	{
+#ifdef FFGL16
+		(void)items; (void)name;
+		SetParamInfo( idx, name6, FF_TYPE_BOOLEAN, false );
+#else
+		(void)name6;
+		SetOptionParamInfo( idx, name, (unsigned)items.size(), 0.f );
+		for( unsigned i = 0; i < items.size(); i++ ) SetParamElementInfo( idx, i, items[ i ], (float)i );
+#endif
+	}
+	static float hostToReal( unsigned idx, float v )
+	{
+#ifdef FFGL16
+		switch( idx )
+		{
+		case P_DURATION: return 2.f + std::clamp( v, 0.f, 1.f ) * 18.f;
+		case P_TURNS: return 2.f + std::round( std::clamp( v, 0.f, 1.f ) * 10.f );
+		case P_PALETTE: return std::min( 3.f, std::floor( std::clamp( v, 0.f, 1.f ) * 4.f ) );
+		case P_WINNERPOS: case P_LANGUAGE: case P_SOURCE: case P_EMOJI: case P_SOUND: return v > 0.5f ? 1.f : 0.f;
+		default: return v;
+		}
+#else
+		(void)idx;
+		return v;
+#endif
+	}
+	static float realToHost( unsigned idx, float v )
+	{
+#ifdef FFGL16
+		switch( idx )
+		{
+		case P_DURATION: return ( v - 2.f ) / 18.f;
+		case P_TURNS: return ( v - 2.f ) / 10.f;
+		case P_PALETTE: return ( v + 0.5f ) / 4.f;
+		default: return v;
+		}
+#else
+		(void)idx;
+		return v;
+#endif
+	}
+	// strip quotes / spaces / file:// that come with pasted paths
+	static std::string cleanPath( std::string v )
+	{
+		const char* ws = " \t\r\n\"'";
+		size_t b = v.find_first_not_of( ws ), e = v.find_last_not_of( ws );
+		v = b == std::string::npos ? std::string() : v.substr( b, e - b + 1 );
+		if( v.rfind( "file://", 0 ) == 0 ) v = v.substr( 7 );
+#ifndef _WIN32
+		// "Copy" in Terminal-style paths escapes spaces: undo "\ "
+		std::string o;
+		for( size_t i = 0; i < v.size(); i++ )
+		{
+			if( v[ i ] == '\\' && i + 1 < v.size() && v[ i + 1 ] == ' ' ) continue;
+			o.push_back( v[ i ] );
+		}
+		v = o;
+#endif
+		return v;
+	}
+
 	// ---- state ----
 	std::mutex mtx;
+	float vpW = 1920.f, vpH = 1080.f;
 	float vals[ P_COUNT ] = {};
-	std::string participantsText, txtPath, photoPath;
+	std::string participantsText, txtPath, photoPath, titleText;
+	bool modeRandom = false;        // current view: wheel or randomizer card (set by Spin Wheel / Randomize)
+	bool freshView = false;
+	// sound state
+	int lastTickSector = INT32_MIN;
+	double lastTickTime = -1e9;
+	bool lastListTarget = false;
+	bool soundOn() const { return vals[ P_SOUND ] > 0.5f; }         // just switched view: show it idle (no old result, no list) until the next draw
+	std::string homeDir;            // Documents/LuckySpin
+	bool useDefaultFile = false;    // participants come from Documents/LuckySpin/participants.txt
+	long long defaultTxtTime = -2;  // last seen modification time of that file
+	std::string photoSignature;     // names of the photos last seen in the photo folder
+	double lastPoll = -1e9;
 	bool useFile = false;
 	std::vector< Entry > entries;
-	std::vector< U32 > history;
+	struct Win
+	{
+		U32 name;
+		std::shared_ptr< Image > photo;
+	};
+	std::vector< Win > winners;// every winner since the last Reset, in order
+	double listToggle = -1e9;
+	float listA = 0.f;
+	double lastUpdate = -1.0;
+	bool listDirty = true;
 	std::map< std::string, std::shared_ptr< Image > > photoCache;
 	int winner = -1;
 	double angle = 0, spinStartAngle = 0, spinDelta = 0, spinDuration = 7, spinStartTime = 0, celebrateStart = -1e9;
@@ -984,13 +1667,15 @@ private:
 	bool spinning = false, spinRequested = false, resetRequested = false, participantsChanged = true;
 	bool wheelDirty = true, overlayDirty = true, cardDirty = true;
 	std::vector< int > shuffleSeq;
+	std::vector< double > shuffleTimes;// seconds from the spin start when each name appears
 	int shuffleIdx = -1;
 	std::mt19937 rng;
-	Canvas canvas, card;
+	Canvas canvas, card, list;
 
-	GLuint prog = 0, vao = 0, vbo = 0, tex[ 3 ] = { 0, 0, 0 };
+	GLuint prog = 0, vao = 0, vbo = 0, tex[ 5 ] = { 0, 0, 0, 0, 0 };
 	GLint uWheel = -1, uOverlay = -1, uCard = -1, uAspect = -1, uPos = -1, uScale = -1, uAngle = -1, uBg = -1, uCelebrate = -1, uElapsed = -1;
-	GLint uMode = -1, uCardSize = -1, uTime = -1, uPulse = -1, uRayA = -1, uRayB = -1;
+	GLint uMode = -1, uCardSize = -1, uTime = -1, uPulse = -1, uRayA = -1, uRayB = -1, uList = -1, uListAlpha = -1;
+	GLint uEmo = -1, uSprN = -1, uSprA = -1, uSprB = -1, uSprC = -1;
 
 	static double nowSec()
 	{
@@ -1004,7 +1689,33 @@ private:
 		return a;
 	}
 	bool english() const { return vals[ P_LANGUAGE ] > 0.5f; }
-	bool randomizer() const { return vals[ P_MODE ] > 0.5f; }
+	bool randomizer() const { return modeRandom; }
+	// Buttons: hosts may send "1" several times for one click (Resolume 6 does), or never send "0".
+	// A press counts only on a rising edge, or when "1" comes again after a pause of 0.35 s.
+	float evLast[ P_COUNT ] = {};
+	double evHigh[ P_COUNT ] = {};
+	bool pressed( unsigned idx, float v )
+	{
+		const double now = nowSec();
+		bool hi = v > 0.5f, fire = false;
+		if( hi ) fire = evLast[ idx ] <= 0.5f || now - evHigh[ idx ] > 0.35;
+		if( hi ) evHigh[ idx ] = now;
+		evLast[ idx ] = v;
+		return fire;
+	}
+	static bool isTextParam( unsigned i ) { return i == P_PARTICIPANTS || i == P_TXTPATH || i == P_PHOTOS; }
+	// title on screen: the Title parameter, or the default for the language; a Title of only spaces hides it
+	U32 titleFor( bool wheel ) const
+	{
+		if( !titleText.empty() )
+		{
+			if( titleText.find_first_not_of( " \t" ) == std::string::npos ) return U32();
+			return utf8Decode( titleText );
+		}
+		if( english() ) return utf8Decode( wheel ? "WHEEL OF FORTUNE" : "RANDOMIZER" );
+		return utf8Decode( wheel ? u8"КОЛЕСО ФОРТУНИ" : u8"РАНДОМАЙЗЕР" );
+	}
+	bool emojiOn() const { return vals[ P_EMOJI ] > 0.5f; }
 	float sizeFactor() const { return ( vals[ P_WHEELSIZE ] * 1.15f + 0.25f ) / 1.8f; }
 	float pulseAmount( double now ) const
 	{
@@ -1017,12 +1728,24 @@ private:
 	// ---- per-frame logic ----
 	void update( double now )
 	{
+		{
+			double dt = lastUpdate < 0 ? 0.0 : std::clamp( now - lastUpdate, 0.0, 1.0 );
+			lastUpdate = now;
+			float step = (float)( dt / 0.5 );
+			const bool lt = listTarget( now );
+			listA = std::clamp( listA + ( lt ? step : -step ), 0.f, 1.f );
+			if( lt && !lastListTarget && soundOn() ) sfx::Mixer::get().play( sfx::Bank::get().listShow, 0.7f );
+			lastListTarget = lt;
+			sfx::Mixer::get().setMaster( soundOn() ? vals[ P_VOLUME ] : 0.f );
+		}
 		if( resetRequested )
 		{
-			history.clear();
+			winners.clear();
+			listDirty = true;
 			rebuild();
 			spinRequested = resetRequested = false;
 		}
+		pollFiles( now );
 		if( participantsChanged && !spinning ) rebuild();
 		if( spinRequested )
 		{
@@ -1034,10 +1757,31 @@ private:
 			double t = std::clamp( ( now - spinStartTime ) / spinDuration, 0.0, 1.0 );
 			double e = t * t * t * ( t * ( t * 6.0 - 15.0 ) + 10.0 );
 			angle    = spinStartAngle + e * spinDelta;
+			if( soundOn() && !modeRandom && !entries.empty() )
+			{
+				// wheel: a click every time a sector boundary passes the pointer
+				int sec = (int)std::floor( angle / ( 2 * M_PI / entries.size() ) );
+				if( lastTickSector != INT32_MIN && sec != lastTickSector && now - lastTickTime > 0.028 )
+				{
+					float g = 0.55f + 0.15f * (float)( ( sec * 7919 ) % 10 ) / 10.f;
+					sfx::Mixer::get().play( sfx::Bank::get().tick, g, 0.f, 0.94f + 0.12f * (float)( ( sec * 31 ) % 10 ) / 10.f );
+					lastTickTime = now;
+				}
+				lastTickSector = sec;
+			}
 			if( !shuffleSeq.empty() )
 			{
-				int k = std::min( (int)shuffleSeq.size() - 1, (int)std::floor( e * ( shuffleSeq.size() - 1 ) + 1e-6 ) );
-				if( k != shuffleIdx ) { shuffleIdx = k; cardDirty = true; lastTick = now; }
+				double el = now - spinStartTime;
+				int k = (int)( std::upper_bound( shuffleTimes.begin(), shuffleTimes.end(), el ) - shuffleTimes.begin() ) - 1;
+				k = std::clamp( k, 0, (int)shuffleSeq.size() - 1 );
+				if( k != shuffleIdx )
+				{
+					shuffleIdx = k;
+					cardDirty  = true;
+					lastTick   = now;
+					if( soundOn() && modeRandom )
+						sfx::Mixer::get().play( sfx::Bank::get().flip, 0.5f, 0.f, 0.96f + 0.08f * (float)( k % 5 ) / 5.f );
+				}
 			}
 			if( t >= 1.0 )
 			{
@@ -1045,14 +1789,81 @@ private:
 				spinning = false;
 				overlayDirty = cardDirty = true;
 				celebrateStart = lastTick = now;
+				sfx::Mixer::get().setRoll( this, 0.f, 14.f );
+				if( soundOn() ) sfx::Mixer::get().play( sfx::Bank::get().fanfare, 0.8f );
 				if( winner >= 0 && winner < (int)entries.size() )
 				{
-					history.insert( history.begin(), entries[ winner ].name );
-					if( history.size() > 5 ) history.resize( 5 );
+					winners.push_back( { entries[ winner ].name, entries[ winner ].photo } );
+					if( winners.size() > 500 ) winners.erase( winners.begin() );
+					listDirty = true;
 				}
 			}
 		}
 	}
+
+	// ---- default folder Documents/LuckySpin ----
+	std::string defaultTxt() const { return homeDir.empty() ? std::string() : homeDir + PATH_SEP + "participants.txt"; }
+	std::string defaultPhotos() const { return homeDir.empty() ? std::string() : homeDir + PATH_SEP + "Photos"; }
+	void ensureLuckyDir()
+	{
+		if( homeDir.empty() ) return;
+		makeDir( dirName( homeDir ) );
+		makeDir( homeDir );
+		makeDir( defaultPhotos() );
+		if( fileMTime( defaultTxt() ) < 0 )
+		{
+			std::string sample;
+			for( char c : participantsText ) sample += ( c == ',' ) ? '\n' : c;
+			std::string clean;
+			for( size_t i = 0; i < sample.size(); i++ ) if( !( sample[ i ] == ' ' && ( i == 0 || sample[ i - 1 ] == '\n' ) ) ) clean += sample[ i ];
+			writeFileUtf8Path( defaultTxt(), clean + "\n" );
+		}
+		defaultTxtTime = fileMTime( defaultTxt() );
+		useDefaultFile = defaultTxtTime >= 0;
+	}
+	std::string currentPhotoDir()
+	{
+		if( !photoPath.empty() )
+		{
+			for( auto& f : listDir( photoPath ) )
+				if( isImageName( f ) ) return photoPath;
+			return dirName( photoPath );
+		}
+		if( useFile && !txtPath.empty() ) return dirName( txtPath );
+		return defaultPhotos();
+	}
+	std::string photoSig( const std::string& dir )
+	{
+		std::string sig;
+		if( dir.empty() ) return sig;
+		std::vector< std::string > v;
+		for( auto& f : listDir( dir ) ) if( isImageName( f ) ) v.push_back( f );
+		std::sort( v.begin(), v.end() );
+		for( auto& f : v ) { sig += f; sig += '|'; }
+		return sig;
+	}
+	// every second: pick up edits of participants.txt and new / removed photos
+	void pollFiles( double now )
+	{
+		if( now - lastPoll < 1.0 ) return;
+		lastPoll = now;
+		long long t = fileMTime( defaultTxt() );
+		if( t >= 0 && t != defaultTxtTime )
+		{
+			defaultTxtTime = t;
+			useDefaultFile = true;
+			useFile        = false;
+			participantsChanged = true;
+		}
+		if( useFile && !txtPath.empty() )
+		{
+			long long t2 = fileMTime( txtPath );
+			if( t2 != txtTime ) { txtTime = t2; participantsChanged = true; }
+		}
+		std::string sig = photoSig( currentPhotoDir() );
+		if( sig != photoSignature ) participantsChanged = true;
+	}
+	long long txtTime = -2;
 
 	// ---- participants ----
 	std::shared_ptr< Image > cachedPhoto( const std::string& path )
@@ -1068,9 +1879,8 @@ private:
 	{
 		entries.clear();
 		// photo folder: explicit photo param, else the TXT file's folder
-		std::string photoDir;
-		if( !photoPath.empty() ) photoDir = dirName( photoPath );
-		else if( useFile && !txtPath.empty() ) photoDir = dirName( txtPath );
+		std::string photoDir = currentPhotoDir();
+		photoSignature       = photoSig( photoDir );
 		std::vector< std::string > photoFiles;
 		if( !photoDir.empty() )
 		{
@@ -1102,31 +1912,28 @@ private:
 		{
 			std::string text = participantsText;
 			if( useFile && !txtPath.empty() )
+			{
 				if( !readFileUtf8Path( txtPath, text ) ) text.clear();
+				txtTime = fileMTime( txtPath );
+			}
+			else if( useDefaultFile )
+			{
+				if( !readFileUtf8Path( defaultTxt(), text ) ) text = participantsText;
+			}
 			if( text.size() >= 3 && (unsigned char)text[ 0 ] == 0xEF && (unsigned char)text[ 1 ] == 0xBB && (unsigned char)text[ 2 ] == 0xBF )
 				text.erase( 0, 3 );
 			std::map< U32, std::string > byKey;
 			for( auto& f : photoFiles ) byKey[ keyOf( utf8Decode( stem( f ) ) ) ] = f;
-			std::string cur;
-			auto flush = [&]() {
-				const char* ws = " \t\r\n\v\f";
-				size_t b = cur.find_first_not_of( ws ), e = cur.find_last_not_of( ws );
-				if( b != std::string::npos )
-				{
-					Entry en;
-					en.name = utf8Decode( cur.substr( b, e - b + 1 ) );
-					auto it = byKey.find( keyOf( en.name ) );
-					if( it != byKey.end() ) en.photo = cachedPhoto( photoDir + sep + it->second );
-					entries.push_back( std::move( en ) );
-				}
-				cur.clear();
-			};
-			for( char c : text )
+			std::string src = ( useFile && !txtPath.empty() ) ? txtPath : std::string();
+			bool csv = src.size() > 4 && lowerAscii( src.substr( src.size() - 4 ) ) == ".csv";
+			for( auto& n : parseNameList( text, csv ) )
 			{
-				if( c == ',' || c == ';' || c == '\n' ) flush();
-				else cur.push_back( c );
+				Entry en;
+				en.name = utf8Decode( n );
+				auto it = byKey.find( keyOf( en.name ) );
+				if( it != byKey.end() ) en.photo = cachedPhoto( photoDir + sep + it->second );
+				entries.push_back( std::move( en ) );
 			}
-			flush();
 		}
 
 		winner              = -1;
@@ -1140,6 +1947,8 @@ private:
 
 	void startSpin( double now )
 	{
+		freshView = false;
+		lastTickSector = INT32_MIN;
 		if( vals[ P_REMOVEWINNER ] > 0.5f && winner >= 0 && winner < (int)entries.size() )
 		{
 			entries.erase( entries.begin() + winner );
@@ -1157,8 +1966,22 @@ private:
 		spinning       = true;
 		overlayDirty = cardDirty = true;
 
-		// randomizer: sequence of shown names, ending on the winner, never the same twice in a row
-		int T = std::max( 12, (int)vals[ P_TURNS ] * 8 );
+		// randomizer: names change fast, then slower; the LAST change is the winner, shown a moment before
+		// the end so the result never jumps to another name. Intervals grow smoothly up to ~0.5 s.
+		const double hold = std::min( 0.9, spinDuration * 0.12 );
+		const double span = spinDuration - hold;
+		const double i0 = 0.12 - vals[ P_TURNS ] * 0.006, i1 = 0.5;
+		int T = 6;
+		auto intervalSum = [&]( int n ) {
+			double sum = 0;
+			for( int k = 0; k < n - 1; k++ ) sum += i0 + ( i1 - i0 ) * std::pow( k / std::max( 1.0, n - 2.0 ), 2.0 );
+			return sum;
+		};
+		while( T < 400 && intervalSum( T + 1 ) <= span ) T++;
+		const double scaleT = span / std::max( 1e-6, intervalSum( T ) );
+		shuffleTimes.assign( T, 0.0 );
+		for( int k = 1; k < T; k++ )
+			shuffleTimes[ k ] = shuffleTimes[ k - 1 ] + ( i0 + ( i1 - i0 ) * std::pow( ( k - 1 ) / std::max( 1.0, T - 2.0 ), 2.0 ) ) * scaleT;
 		shuffleSeq.assign( T, winner );
 		std::uniform_int_distribution< int > d( 0, n - 1 );
 		for( int i = T - 2; i >= 0; i-- )
@@ -1204,6 +2027,127 @@ private:
 		}
 	}
 
+	// ---- positions of things the emoji sit next to (filled by the draw functions) ----
+	struct Anchors
+	{
+		// randomizer card, in card pixels (0..1024)
+		bool cardIdle = false, cardShuffle = false, cardResult = false, cardLabel = false, cardPhoto = false;
+		float labelX0 = 0, labelX1 = 0, labelY = 0, photoX = 0, photoY = 0, photoD = 0, faceX = 0, faceY = 0, faceD = 0;
+		// wheel overlay, in overlay pixels (0..1536)
+		bool banner = false, hubFace = false;
+		float bannerY = 0, hubD = 0;
+		// winners list, in list pixels (0..1024)
+		float titleHalf = 0;
+	} anc;
+
+	static float popIn( double t )// 0 -> 1 with a small overshoot
+	{
+		if( t <= 0 ) return 0.f;
+		if( t >= 0.45 ) return 1.f;
+		double x = t / 0.45, c1 = 1.70158, c3 = c1 + 1;
+		return (float)( 1 + c3 * std::pow( x - 1, 3 ) + c1 * std::pow( x - 1, 2 ) );
+	}
+
+	// emoji sprites for this frame: A = (x, y, size, alpha) in shader p-space, B = (u0, v0, mirror, layer)
+	int buildSprites( double now, float* A, float* B, float* C )
+	{
+		if( !emojiOn() ) return 0;
+		int n = 0;
+		const float cs = sizeFactor() * 0.78f;
+		auto add = [&]( int emo, float px, float py, float size, double t, bool mirror, int layer, float alpha = 1.f, float rot = 0.f, float shine = -9.f ) {
+			if( n >= 8 || size <= 0 ) return;
+			const EmojiSheet& es = EMOJI_SHEETS[ emo ];
+			double ph = std::fmod( std::max( 0.0, t ), (double)es.loop ) / es.loop;
+			int fr = std::min( es.frames - 1, (int)( ph * es.frames ) );
+			int cell = es.cell, perRow = 768 / cell;
+			A[ n * 4 + 0 ] = px; A[ n * 4 + 1 ] = py; A[ n * 4 + 2 ] = size; A[ n * 4 + 3 ] = alpha;
+			B[ n * 4 + 0 ] = ( ( emo % 4 ) * 768 + ( fr % perRow ) * cell ) / (float)ATLAS_W;
+			B[ n * 4 + 1 ] = ( ( emo / 4 ) * 768 + ( fr / perRow ) * cell ) / (float)ATLAS_H;
+			B[ n * 4 + 2 ] = mirror ? 1.f : 0.f;
+			B[ n * 4 + 3 ] = (float)layer;
+			C[ n * 4 + 0 ] = rot; C[ n * 4 + 1 ] = shine;
+			C[ n * 4 + 2 ] = cell / (float)ATLAS_W; C[ n * 4 + 3 ] = cell / (float)ATLAS_H;
+			n++;
+		};
+		// the 3D trophy, brought to life: floats, tilts and a highlight sweeps across it every few seconds
+		auto trophy = [&]( float px, float py, float size, int layer, float alpha = 1.f ) {
+			double tt = now - t0;
+			float bob = (float)std::sin( tt * 2.1 ) * size * 0.035f;
+			float rot = (float)std::sin( tt * 1.3 ) * 0.07f;
+			float sw = (float)std::fmod( tt, 3.2 ) / 1.1f;// sweep 0..1 during the first 1.1 s of every 3.2 s
+			add( EMO_TROPHY, px, py + bob, size * ( 1.f + 0.02f * (float)std::sin( tt * 4.2 ) ), 0, false, layer, alpha, rot, sw <= 1.f ? -0.3f + sw * 1.9f : -9.f );
+		};
+		auto card = [&]( float x, float y, float d ) { return std::array< float, 3 >{ ( x / CARD - 0.5f ) * cs, ( y / CARD - 0.5f ) * cs, d / CARD * cs }; };
+		auto ovl  = [&]( float x, float y, float d ) { return std::array< float, 3 >{ x / TEX - 0.5f, y / TEX - 0.5f, d / TEX }; };
+		const double since = now - celebrateStart;
+		const float pop = popIn( since );
+		if( randomizer() )
+		{
+			if( anc.cardIdle )
+			{
+				auto c = card( 512, 360, 430 );
+				trophy( c[ 0 ], c[ 1 ], c[ 2 ], 0 );
+			}
+			if( anc.cardShuffle )
+			{
+				auto c = card( 512, 92, 150 );
+				add( EMO_CROSSED_FINGERS, c[ 0 ], c[ 1 ], c[ 2 ], now - spinStartTime, false, 0 );
+			}
+			if( anc.cardResult )
+			{
+				if( anc.cardLabel )
+				{
+					auto l = card( anc.labelX0 - 68, anc.labelY, 150 );
+					auto r = card( anc.labelX1 + 68, anc.labelY, 150 );
+					add( EMO_POPPER, l[ 0 ], l[ 1 ], l[ 2 ] * pop, since, true, 0 );
+					add( EMO_POPPER, r[ 0 ], r[ 1 ], r[ 2 ] * pop, since, false, 0 );
+				}
+				auto f = card( anc.faceX, anc.faceY, anc.faceD );
+				trophy( f[ 0 ], f[ 1 ], f[ 2 ] * popIn( since - 0.15 ), 0 );
+			}
+		}
+		else
+		{
+			if( anc.banner )
+			{
+				auto l = ovl( 409.242f - 52, anc.bannerY + 19, 110 );
+				auto r = ovl( 1126.76f + 52, anc.bannerY + 19, 110 );
+				add( EMO_POPPER, l[ 0 ], l[ 1 ], l[ 2 ] * pop, since, true, 0 );
+				add( EMO_POPPER, r[ 0 ], r[ 1 ], r[ 2 ] * pop, since, false, 0 );
+			}
+			if( anc.hubFace )
+			{
+				auto h = ovl( 768, 768, anc.hubD );
+				trophy( h[ 0 ], h[ 1 ], h[ 2 ] * popIn( since - 0.15 ), 0 );
+			}
+		}
+		// winners list title: two DIFFERENT victory emoji that change every few seconds
+		if( listAlphaAt( now ) > 0.f )
+		{
+			static const int pool[] = { EMO_POPPER, EMO_PARTY_FACE, EMO_STAR_STRUCK, EMO_GLOWING_STAR, EMO_CLAPPING,
+			                            EMO_HUNDRED, EMO_RAISING_HANDS, EMO_SUNGLASSES, EMO_THUMBS_UP, EMO_TROPHY };
+			const int P = (int)( sizeof pool / sizeof pool[ 0 ] );
+			const double slotLen = 3.4, tt = now - t0;
+			const long slot = (long)std::floor( tt / slotLen );
+			const double inSlot = tt - slot * slotLen;
+			auto pick = [&]( long sl, int k ) {
+				unsigned h = (unsigned)( sl * 2654435761u ) ^ ( (unsigned)k * 40503u + 0x9e37u );
+				h ^= h >> 13; h *= 0x5bd1e995u; h ^= h >> 15;
+				return (int)( h % (unsigned)P );
+			};
+			int a = pick( slot, 1 ), b = pick( slot, 2 );
+			if( b == a ) b = ( a + 1 + (int)( pick( slot, 3 ) % ( P - 1 ) ) ) % P;
+			float k = popIn( inSlot ) * ( inSlot > slotLen - 0.25 ? (float)( ( slotLen - inSlot ) / 0.25 ) : 1.f );
+			auto l = card( 512 - anc.titleHalf - 66, 112, 124 );
+			auto r = card( 512 + anc.titleHalf + 66, 112, 124 );
+			if( pool[ a ] == EMO_TROPHY ) trophy( l[ 0 ], l[ 1 ], l[ 2 ] * k, 1 );
+			else add( pool[ a ], l[ 0 ], l[ 1 ], l[ 2 ] * k, inSlot, false, 1 );
+			if( pool[ b ] == EMO_TROPHY ) trophy( r[ 0 ], r[ 1 ], r[ 2 ] * k, 1 );
+			else add( pool[ b ], r[ 0 ], r[ 1 ], r[ 2 ] * k, inSlot + 0.4, false, 1 );
+		}
+		return n;
+	}
+
 	// ---- wheel drawing (geometry identical to the original) ----
 	void drawWheel()
 	{
@@ -1227,7 +2171,27 @@ private:
 				float ox = C + cosA * rad * 0.55f, oy = C + sinA * rad * 0.55f;
 				if( std::cos( mr ) < 0 ) { cosA = -cosA; sinA = -sinA; }
 				float fs = ( vals[ P_FONTSIZE ] + 0.5f ) * base * 0.598889f;
-				canvas.drawFitted( entries[ i ].name, fs, -rad * 0.38f, -fs * 0.8f, rad * 0.76f, fs * 1.6f, ox, oy, cosA, sinA );
+				if( n <= 12 )
+					canvas.drawFitted( entries[ i ].name, fs, -rad * 0.38f, -fs * 0.8f, rad * 0.76f, fs * 1.6f, ox, oy, cosA, sinA );
+				else
+				{
+					// many names: text sits against the rim and the size is chosen so that the inner end of
+					// the text still fits in its (narrow) sector - neighbours never overlap
+					Font& F         = Font::get();
+					const float rOut = rad * 0.93f, rMin = s * 75.f;
+					const double sectorRad = 2 * M_PI / n;
+					float w = 0;
+					for( ; fs > 8.f; fs -= 0.5f )
+					{
+						w = F.width( entries[ i ].name, fs ) + fs / 3.f;
+						float rIn = std::max( rMin, rOut - w );
+						if( rOut - rIn >= w - 0.5f && rIn * sectorRad >= fs * 1.22f ) break;
+					}
+					w = std::min( w, rOut - rMin );
+					const float rc = rOut - w * 0.5f;
+					const float cx = C + (float)std::cos( mr ) * rc, cy = C + (float)std::sin( mr ) * rc;
+					canvas.drawText( entries[ i ].name, fs, -w * 0.5f - 2, -fs * 0.8f, w + 4, fs * 1.6f, cx, cy, cosA, sinA );
+				}
 			}
 		}
 		canvas.fillCircle( C - s * 65.f, C - s * 65.f, s * 130.f, GOLD );
@@ -1244,11 +2208,15 @@ private:
 	void drawOverlay()
 	{
 		canvas.clear();
+		anc.banner = anc.hubFace = false;
 		const float s = sizeFactor(), rad = s * 599.04f, C = 768.f, tl = C - rad, m = s * 38.f;
 		float tri[ 6 ] = { C - m, tl - m, C + m, tl - m, C, tl + m };
-		if( !spinning && winner >= 0 && winner < (int)entries.size() && vals[ P_SHOWWINNER ] > 0.5f )
+		if( !spinning && !freshView && winner >= 0 && winner < (int)entries.size() && vals[ P_SHOWWINNER ] > 0.5f )
 		{
 			float y = vals[ P_WINNERPOS ] > 0.5f ? ( tl - m ) - 4.79111f - 38.3289f : rad + C + s * 12.f + 4.79111f;
+			anc.banner  = true;
+			anc.bannerY = y;
+			if( !entries[ winner ].photo ) { anc.hubFace = true; anc.hubD = std::max( s * 300.f, 150.f ); }
 			canvas.fillRect( 409.242f, y, 717.517f, 38.3289f, DARK );
 			U32 t = winnerLabel( true );
 			t.insert( t.end(), entries[ winner ].name.begin(), entries[ winner ].name.end() );
@@ -1263,7 +2231,92 @@ private:
 		}
 		else if( entries.empty() )
 			canvas.drawFitted( addLabel(), 50.f, tl, 698.f, 2 * rad, 140.f );
+		else
+		{
+			// title banner while waiting / spinning, in the same place as the winner banner
+			U32 title = titleFor( true );
+			if( !title.empty() )
+			{
+				float y = vals[ P_WINNERPOS ] > 0.5f ? ( tl - m ) - 4.79111f - 38.3289f : rad + C + s * 12.f + 4.79111f;
+				canvas.fillRect( 409.242f, y, 717.517f, 38.3289f, DARK );
+				canvas.drawFitted( title, 31.1422f, 415.23f, y + 1.19778f, 705.539f, 35.9333f, 0, 0, 1, 0, 0xfff6c445 );
+			}
+		}
 		canvas.fillTriangle( tri, GOLD );
+	}
+
+	// Winners List: the wheel / card fades out and the list fades in. When the switch is on, the list
+	// comes back by itself ~2.5 s after every draw (time to see the winner and the confetti).
+	float listAlphaAt( double ) const
+	{
+		float t = std::clamp( listA, 0.f, 1.f );
+		return t * t * ( 3 - 2 * t );
+	}
+	bool listTarget( double now ) const
+	{
+		return vals[ P_SHOWLIST ] > 0.5f && !spinning && !spinRequested && !freshView && now - celebrateStart >= 2.5;
+	}
+
+	// ---- winners list panel (1024 x 1024, shown over the wheel / card) ----
+	void drawList()
+	{
+		list.clear();
+		const float W = (float)CARD, cx = W * 0.5f;
+		list.fillRect( 24, 24, W - 48, W - 48, 0xfa15161c, 56 );
+		// title
+		U32 title = utf8Decode( english() ? "WINNERS" : u8"ПЕРЕМОЖЦІ" );
+		{
+			float tw = std::min( 560.f, Font::get().width( title, 64.f ) + 20.f );
+			anc.titleHalf = tw * 0.5f;
+			list.drawFitted( title, 64.f, cx - tw * 0.5f - 10, 64, tw + 20, 100, 0, 0, 1, 0, 0xfff6c445 );
+		}
+		list.fillRect( 90, 186, W - 180, 4, 0x66f6c445, 2 );
+		if( winners.empty() )
+		{
+			list.drawFitted( utf8Decode( english() ? "No winners yet" : u8"Переможців ще немає" ), 54.f, 60, 430, W - 120, 120, 0, 0, 1, 0, 0xccffffff );
+			return;
+		}
+		// last 20 winners, numbered from the start of the session
+		const size_t total = winners.size(), shown = std::min< size_t >( total, 20 ), first = total - shown;
+		const int cols = shown > 10 ? 2 : 1;
+		const int rows = cols == 1 ? (int)shown : 10;
+		const float top = 214, bottom = W - 60, rowH = std::min( 96.f, ( bottom - top ) / rows );
+		const float colW = ( W - 120 ) / cols, fs = rowH * 0.56f;
+		bool anyPhoto = false;
+		for( size_t k = 0; k < shown; k++ ) anyPhoto = anyPhoto || (bool)winners[ first + k ].photo;
+		for( size_t k = 0; k < shown; k++ )
+		{
+			const Win& w = winners[ first + k ];
+			int c = cols == 1 ? 0 : (int)( k / 10 ), r = cols == 1 ? (int)k : (int)( k % 10 );
+			float x = 60 + c * colW, y = top + r * rowH;
+			bool last = first + k == total - 1;
+			if( last ) list.fillRect( x - 8, y + 3, colW - 4, rowH - 6, 0x40f6c445, ( rowH - 6 ) * 0.5f );
+			float d = rowH * 0.78f;
+			list.fillCircle( x, y + ( rowH - d ) * 0.5f, d, last ? 0xfff6c445 : 0xff3a3d4f );
+			char num[ 8 ];
+			snprintf( num, sizeof num, "%zu", first + k + 1 );
+			list.drawFitted( utf8Decode( num ), d * 0.5f, x - 10, y, d + 20, rowH, 0, 0, 1, 0, last ? 0xff1b1c22 : 0xffffffff );
+			float nx = x + d + 14;
+			if( anyPhoto )
+			{
+				if( w.photo ) list.drawPhotoCircle( *w.photo, nx + d * 0.5f, y + rowH * 0.5f, d );
+				else list.fillCircle( nx, y + ( rowH - d ) * 0.5f, d, 0xff2a2c38 );
+				nx += d + 12;
+			}
+			float nw = x + colW - 16 - nx;
+			// left-aligned name: measure and place a centered box of exactly the text width
+			Font& F = Font::get();
+			float size = fs;
+			while( size > 12 && F.width( w.name, size ) + size / 3.f > nw ) size -= 1.f;
+			float tw = std::min( nw, F.width( w.name, size ) + size / 3.f + 6 );
+			list.drawText( w.name, size, nx, y, tw, rowH, 0, 0, 1, 0, 0xffffffff );
+		}
+		if( total > shown )
+		{
+			char more[ 64 ];
+			snprintf( more, sizeof more, english() ? "+%zu earlier" : "+%zu раніше", first );
+			list.drawFitted( utf8Decode( more ), 28.f, W - 300, W - 70, 240, 40, 0, 0, 1, 0, 0x99ffffff );
+		}
 	}
 
 	// ---- randomizer card (1024 x 1024, drawn over the rays) ----
@@ -1272,11 +2325,15 @@ private:
 		card.clear();
 		const float W = (float)CARD, cx = W * 0.5f;
 		const float fsK = 0.6f + vals[ P_FONTSIZE ] * 0.8f;// Font Size param: 0.6x .. 1.4x
-		const bool result = !spinning && winner >= 0 && winner < (int)entries.size();
+		const bool result = !spinning && !freshView && winner >= 0 && winner < (int)entries.size();
 		const bool shuffling = spinning && shuffleIdx >= 0 && shuffleIdx < (int)shuffleSeq.size();
 
+		anc.cardIdle = anc.cardShuffle = anc.cardResult = anc.cardLabel = anc.cardPhoto = false;
+		const bool emo = emojiOn();
 		auto historyLine = [&]() {
-			if( history.empty() ) return;
+			if( winners.empty() ) return;
+			std::vector< U32 > history;
+			for( size_t i = 0; i < winners.size() && i < 5; i++ ) history.push_back( winners[ winners.size() - 1 - i ].name );
 			U32 h = utf8Decode( english() ? "Recent: " : u8"Останні: " );
 			for( size_t i = 0; i < history.size(); i++ )
 			{
@@ -1289,29 +2346,27 @@ private:
 
 		if( entries.empty() )
 		{
-			card.drawTrophy( cx, 400, 1.35f );
-			card.drawFittedShadow( addLabel(), 70.f * fsK, 60, 700, W - 120, 120 );
+			card.drawFittedShadow( addLabel(), 70.f * fsK, 60, 452, W - 120, 120 );
 			return;
 		}
 		if( !result && !shuffling )
 		{
-			// idle
-			card.drawTrophy( cx, 360, 1.55f );
-			if( english() ) card.drawFittedShadow( utf8Decode( "RANDOM PICK" ), 96.f * fsK, 50, 700, W - 100, 150 );
-			else
-			{
-				card.drawFittedShadow( utf8Decode( u8"ГЕНЕРАЦІЯ" ), 84.f * fsK, 50, 655, W - 100, 115 );
-				card.drawFittedShadow( utf8Decode( u8"ВИПАДКОВОГО ЗНАЧЕННЯ" ), 64.f * fsK, 50, 765, W - 100, 100 );
-			}
-			historyLine();
+			// idle: an animated emoji above the caption (or just the caption, centred)
+			anc.cardIdle = emo;
+			U32 title = titleFor( false );
+			if( !title.empty() ) card.drawFittedShadow( title, 120.f * fsK, 40, emo ? 640.f : 420.f, W - 80, 170 );
 			return;
 		}
 		const Entry& e = entries[ result ? winner : shuffleSeq[ shuffleIdx ] ];
 		const bool label = result && vals[ P_SHOWWINNER ] > 0.5f;
+		anc.cardShuffle = emo && !result;
+		anc.cardResult  = emo && result;
 		if( label )
 		{
 			U32 lb = winnerLabel( false );
-			float lw = std::min( W - 200, Font::get().width( lb, 44 ) + 90 );
+			float lw = std::min( W - 400, Font::get().width( lb, 44 ) + 90 );
+			anc.cardLabel = true;
+			anc.labelX0 = cx - lw * 0.5f; anc.labelX1 = cx + lw * 0.5f; anc.labelY = 106;
 			card.fillRect( cx - lw * 0.5f, 70, lw, 72, 0xfff6c445, 36 );
 			card.drawFitted( lb, 44.f, cx - lw * 0.5f, 70, lw, 72, 0, 0, 1, 0, 0xff2b2f45 );
 		}
@@ -1320,16 +2375,16 @@ private:
 			float d = 430, py = label ? 420 : 390;
 			card.fillCircle( cx - d * 0.5f - 14, py - d * 0.5f - 14, d + 28, 0xffffffff );
 			card.drawPhotoCircle( *e.photo, cx, py, d );
-			if( result ) card.drawTrophy( cx + 230, py + 150, 0.55f );
+			anc.faceX = cx + 205; anc.faceY = py + 150; anc.faceD = 200;
 			card.drawFittedShadow( e.name, 110.f * fsK, 40, label ? 660 : 640, W - 80, 170 );
 		}
 		else
 		{
-			if( result ) card.drawTrophy( cx, 330, 0.95f );
-			float y = result ? 520 : 400;
+			anc.faceX = cx; anc.faceY = 320; anc.faceD = 290;
+			float y = ( result && emo ) ? 520 : 400;
 			card.drawFittedShadow( e.name, 150.f * fsK, 30, y, W - 60, 230 );
 		}
-		if( result ) historyLine();
+
 	}
 
 	// ---- GL ----
@@ -1338,8 +2393,13 @@ private:
 		glBindTexture( GL_TEXTURE_2D, tex[ which ] );
 		glPixelStorei( GL_UNPACK_ALIGNMENT, 4 );
 		glPixelStorei( GL_UNPACK_ROW_LENGTH, 0 );
+#ifdef FFGL16
+		glTexParameteri( GL_TEXTURE_2D, GL_GENERATE_MIPMAP, GL_TRUE );
+		glTexImage2D( GL_TEXTURE_2D, 0, GL_RGBA8, c.W, c.H, 0, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, c.px.data() );
+#else
 		glTexImage2D( GL_TEXTURE_2D, 0, GL_RGBA8, c.W, c.H, 0, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, c.px.data() );
 		glGenerateMipmap( GL_TEXTURE_2D );
+#endif
 		glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR );
 		glBindTexture( GL_TEXTURE_2D, 0 );
 	}
@@ -1355,7 +2415,9 @@ private:
 		{
 			char log[ 1024 ];
 			glGetShaderInfoLog( sh, sizeof log, nullptr, log );
+#ifndef FFGL16
 			FFGLLog::LogToHost( log );
+#endif
 			glDeleteShader( sh );
 			return 0;
 		}
@@ -1369,6 +2431,8 @@ private:
 		prog = glCreateProgram();
 		glAttachShader( prog, vs );
 		glAttachShader( prog, fs );
+		glBindAttribLocation( prog, 0, "vPosition" );
+		glBindAttribLocation( prog, 1, "vUV" );
 		glLinkProgram( prog );
 		glDeleteShader( vs );
 		glDeleteShader( fs );
@@ -1391,7 +2455,15 @@ private:
 		uPulse     = glGetUniformLocation( prog, "pulse" );
 		uRayA      = glGetUniformLocation( prog, "rayA" );
 		uRayB      = glGetUniformLocation( prog, "rayB" );
+		uList      = glGetUniformLocation( prog, "listTex" );
+		uListAlpha = glGetUniformLocation( prog, "listAlpha" );
+		uEmo       = glGetUniformLocation( prog, "emoTex" );
+		uSprN      = glGetUniformLocation( prog, "sprN" );
+		uSprA      = glGetUniformLocation( prog, "sprA" );
+		uSprB      = glGetUniformLocation( prog, "sprB" );
+		uSprC      = glGetUniformLocation( prog, "sprC" );
 
+#ifndef FFGL16
 		const float quad[] = { -1, -1, 0, 0, 1, -1, 1, 0, -1, 1, 0, 1, 1, 1, 1, 1 };
 		glGenVertexArrays( 1, &vao );
 		glBindVertexArray( vao );
@@ -1405,8 +2477,9 @@ private:
 		glBindVertexArray( 0 );
 		glBindBuffer( GL_ARRAY_BUFFER, 0 );
 
-		glGenTextures( 3, tex );
-		for( int i = 0; i < 3; i++ )
+#endif
+		glGenTextures( 5, tex );
+		for( int i = 0; i < 5; i++ )
 		{
 			glBindTexture( GL_TEXTURE_2D, tex[ i ] );
 			glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR );
@@ -1417,7 +2490,24 @@ private:
 			glTexImage2D( GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, &zero );
 			glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR );
 		}
+		// emoji atlas (no mipmaps: sprite cells sit next to each other)
+		{
+			std::vector< uint32_t > atlas;
+			buildEmojiAtlas( atlas );
+			glBindTexture( GL_TEXTURE_2D, tex[ 4 ] );
+			glPixelStorei( GL_UNPACK_ALIGNMENT, 4 );
+			glTexImage2D( GL_TEXTURE_2D, 0, GL_RGBA8, ATLAS_W, ATLAS_H, 0, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, atlas.data() );
+			glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR );
+		}
 		glBindTexture( GL_TEXTURE_2D, 0 );
 		return true;
 	}
 };
+
+#ifdef FFGL16
+static FFResult __stdcall CreateWheelOfFortune( CFreeFrameGLPlugin** pp )
+{
+	*pp = new WheelOfFortune();
+	return *pp ? FF_SUCCESS : FF_FAIL;
+}
+#endif
