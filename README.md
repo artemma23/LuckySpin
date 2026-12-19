@@ -44,6 +44,7 @@ Works on **macOS** (Apple Silicon and Intel) and **Windows** (64-bit).
 
 ### 🆕 What's new in 3.1
 - 📞 **Phone numbers** as participants: `+380 (67) 412-89-34`, `0674128934`, `380 674128934`, `380674128934`, `8 067 …` — all shown in one style `+380 (67) 412-89-34`
+- 🔢 **Number draw**: type a range like `1-100` into *Participants* — the wheel / randomizer draws a number (like a lottery)
 - 🧾 **Mixed lists** of names and numbers in one column (names split over two lines, people without a number)
 - ✉️ **E-mails** as participants, or a whole table *№ · First name · Last name · Phone · E-mail* — the plugin takes the names (or the phone / e-mail when there are no names)
 - 👥 **Big lists, 100 – 500 – 1000+ people**: the wheel stays clean (names are shown while they are readable, then just coloured sectors with a clean centre), photos load in the background so Resolume never freezes
@@ -121,6 +122,10 @@ Documents/LuckySpin/
 - **phone numbers** work too, in any form: `+380 (67) 412-89-34`, `0674128934`, `380 674128934`, `380674128934` — one per line, in a column, or squeezed into one line by Resolume 6. They are shown as `+380 (67) 412-89-34`
 - **a mixed list** also works: names and numbers in one column, a name split over two lines (*Олександр* / *Коваленко*), people without a number — every name and every number is a separate participant (a first name and a last name on two lines in a row stay one person). In a **table** (*Name* and *Phone* in one row) the row is one person and the name is shown
 - **e-mails** work the same way. A table *№ · First name · Last name · Phone · E-mail* gives the names; copy only the *Phone* or *E-mail* column if you want to draw by number / e-mail
+
+**Random number (1 – 100, 1 – 1000 …)**
+- type a range into **Participants** (or `participants.txt`): `1-100`, `1 - 100`, `1..100`, `1 to 100`, `from 1 to 100`
+- every number becomes a participant: spin the wheel or press *Randomize* — the drawn number is shown big; **No Repeats** removes numbers that already won
 
 **Big lists (100 – 500 – 1000+ people)**
 - up to about **100–150 people** (depends on *Size*) the names are written on the wheel (they get smaller with more people); with more, the wheel shows thin coloured sectors with a clean centre, and the winner appears in the banner
@@ -200,6 +205,7 @@ Third-party: FFGL SDK, stb (public domain / MIT), GLEW, GLee, [Microsoft Fluent 
 
 ### 🆕 Що нового у 3.1
 - 📞 **Номери телефонів** як учасники: `+380 (67) 412-89-34`, `0674128934`, `380 674128934`, `380674128934`, `8 067 …` — усі показуються в одному вигляді `+380 (67) 412-89-34`
+- 🔢 **Розіграш чисел**: впишіть діапазон, наприклад `1-100`, у *Participants* — колесо / рандомайзер вибере число (як лотерея)
 - 🧾 **Змішані списки**: імена й номери в одному стовпці (ім'я на двох рядках, люди без номера)
 - ✉️ **Пошта (e-mail)** як учасники, або ціла таблиця *№ · Ім'я · Прізвище · Телефон · Email* — плагін бере імена (або телефон / пошту, якщо імен немає)
 - 👥 **Великі списки, 100 – 500 – 1000+ людей**: колесо лишається охайним (імена видно, поки їх можна прочитати, далі — кольорові сектори з чистим центром), фото вантажаться у фоні, тож Resolume не зависає
@@ -278,6 +284,10 @@ xattr -dr com.apple.quarantine ~/Documents/Resolume\ Arena\ 6/Extra\ Effects/Whe
 - **номери телефонів** теж підходять у будь-якому вигляді: `+380 (67) 412-89-34`, `0674128934`, `380 674128934`, `380674128934` — кожен з нового рядка, стовпцем або стиснуті Resolume 6 в один рядок. Показуються як `+380 (67) 412-89-34`
 - **змішаний список** теж підходить: імена й номери в одному стовпці, ім'я на двох рядках (*Олександр* / *Коваленко*), люди без номера — кожне ім'я і кожен номер стає окремим учасником (ім'я та прізвище на двох рядках поспіль лишаються однією людиною). У **таблиці** (*Ім'я* і *Телефон* в одному рядку) рядок — це одна людина, показується ім'я
 - **пошта (e-mail)** працює так само. З таблиці *№ · Ім'я · Прізвище · Телефон · Email* беруться імена; скопіюйте лише стовпець *Телефон* або *Email*, якщо розігруєте за номером / поштою
+
+**Випадкове число (1 – 100, 1 – 1000 …)**
+- впишіть діапазон у **Participants** (або в `participants.txt`): `1-100`, `1 - 100`, `1..100`, `від 1 до 100`
+- кожне число стає учасником: крутіть колесо або натисніть *Randomize* — випале число показується великим; **No Repeats** прибирає числа, які вже виграли
 
 **Великі списки (100 – 500 – 1000+ людей)**
 - приблизно до **100–150 людей** (залежить від *Size*) імена пишуться на колесі (що більше людей, то дрібніше); далі колесо показує тонкі кольорові сектори з чистим центром, а переможець з'являється на плашці

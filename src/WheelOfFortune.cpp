@@ -1460,6 +1460,45 @@ static bool parsePhones( const std::string& rawText, std::vector< std::string >&
 	return true;
 }
 
+// "1-100", "1 – 100", "1..100", "1 to 100", "від 1 до 100", "from 1 to 100" (at most 100000 numbers)
+static bool parseRange( const std::string& text, long long& a, long long& b )
+{
+	std::vector< std::string > w;// words, with digits and separators split apart
+	{
+		U32 u = utf8Decode( trimWs( text ) );
+		std::string cur;
+		int kind = 0;// 1 digits, 2 other
+		auto push = [ & ]() { if( !cur.empty() ) w.push_back( cur ); cur.clear(); };
+		for( uint32_t c : u )
+		{
+			if( c == ' ' || c == '\n' || c == '\t' || c == 0xA0 ) { push(); kind = 0; continue; }
+			int k = ( c >= '0' && c <= '9' ) ? 1 : 2;
+			if( k != kind ) push();
+			kind = k;
+			putUtf8( cur, lowerCp( c ) );
+		}
+		push();
+	}
+	if( w.empty() || w.size() > 5 ) return false;
+	size_t i = 0;
+	if( w[ i ] == u8"від" || w[ i ] == "from" || w[ i ] == u8"от" || w[ i ] == u8"з" ) i++;
+	auto num = [ & ]( long long& v ) {
+		if( i >= w.size() || w[ i ].size() > 9 || !( w[ i ][ 0 ] >= '0' && w[ i ][ 0 ] <= '9' ) ) return false;
+		v = std::atoll( w[ i ].c_str() );
+		i++;
+		return true;
+	};
+	if( !num( a ) || i >= w.size() ) return false;
+	static const char* seps[] = { "-", u8"–", u8"—", "..", "...", u8"…", "to", u8"до", ":" };
+	bool sep = false;
+	for( const char* sp : seps ) if( w[ i ] == sp ) sep = true;
+	if( !sep ) return false;
+	i++;
+	if( !num( b ) || i != w.size() ) return false;
+	if( b < a ) std::swap( a, b );
+	return b - a < 100000;
+}
+
 static std::vector< std::string > parseNameList( std::string text, bool csv )
 {
 	std::vector< std::string > names;
@@ -1473,6 +1512,16 @@ static std::vector< std::string > parseNameList( std::string text, bool csv )
 			putUtf8( o, c );
 		}
 		text = o;
+	}
+	{
+		// a number range: "1-100", "1 – 100", "1..100", "від 1 до 100", "from 1 to 100" -> 1, 2, ... 100
+		long long a, b;
+		if( parseRange( text, a, b ) )
+		{
+			std::vector< std::string > nums;
+			for( long long v = a; v <= b; v++ ) nums.push_back( std::to_string( v ) );
+			return nums;
+		}
 	}
 	{
 		// phone numbers (alone or next to names), even when line breaks were lost
@@ -2914,7 +2963,11 @@ private:
 		{
 			anc.faceX = cx; anc.faceY = 320; anc.faceD = 290;
 			float y = ( result && emo ) ? 520 : 400;
-			card.drawFittedShadow( e.name, 150.f * fsK, 30, y, W - 60, 230 );
+			// a drawn number ("1-100" list) is shown big, like a lottery ball
+			bool numeric = !e.name.empty() && e.name.size() <= 6;
+			for( uint32_t c : e.name ) numeric = numeric && c >= '0' && c <= '9';
+			if( numeric ) card.drawFittedShadow( e.name, 330.f * fsK, 30, y - 110, W - 60, 420 );
+			else card.drawFittedShadow( e.name, 150.f * fsK, 30, y, W - 60, 230 );
 		}
 
 	}

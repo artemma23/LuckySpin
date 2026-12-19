@@ -8,6 +8,7 @@
 
 ### 🇺🇦 Що нового у 3.1
 - 📞 Номери телефонів у будь-якому вигляді (`+380 (67) 412-89-34`, `0674128934`, `380674128934` …)
+- 🔢 Розіграш чисел: впишіть `1-100` у Participants
 - 🧾 Змішані списки: імена й номери в одному стовпці
 - ✉️ Пошта (e-mail) і цілі таблиці «№ · Ім'я · Прізвище · Телефон · Email»
 - 👥 Великі списки на 100–500–1000+ людей: охайне колесо, фото вантажаться у фоні без зависань
@@ -24,6 +25,7 @@
 
 ### 🇬🇧 What's new in 3.1
 - 📞 Phone numbers in any form (`+380 (67) 412-89-34`, `0674128934`, `380674128934` …)
+- 🔢 Number draw: type `1-100` into Participants
 - 🧾 Mixed lists: names and numbers in one column
 - ✉️ E-mails and whole tables "№ · First name · Last name · Phone · E-mail"
 - 👥 Big lists of 100–500–1000+ people: clean wheel, photos load in the background without freezes
