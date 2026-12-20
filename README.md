@@ -30,7 +30,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/preview.png" width="720" alt="LuckySpin preview">
+  <img src="docs/demo-wheel.gif" width="400" alt="Wheel of Fortune"> <img src="docs/demo-randomizer.gif" width="400" alt="Randomizer">
 </p>
 
 ---
@@ -124,7 +124,7 @@ Documents/LuckySpin/
 
 > Text files must be saved as **UTF-8** (default in TextEdit "Plain Text" and in Notepad).
 
-<p align="center"><img src="docs/winners-list.png" width="600" alt="Winners List"></p>
+<p align="center"><img src="docs/demo-winners-list.gif" width="480" alt="Winners List"></p>
 
 ### 🎛️ Control panel
 
@@ -277,7 +277,7 @@ xattr -dr com.apple.quarantine ~/Documents/Resolume\ Arena\ 6/Extra\ Effects/Whe
 
 > Текстові файли треба зберігати в кодуванні **UTF-8**: так зберігає Блокнот і TextEdit у режимі «Простий текст».
 
-<p align="center"><img src="docs/winners-list.png" width="600" alt="Winners List"></p>
+<p align="center"><img src="docs/demo-winners-list.gif" width="480" alt="Winners List"></p>
 
 ### 🎛️ Панель керування
 
