@@ -49,17 +49,6 @@ Works on **macOS** (Apple Silicon and Intel) and **Windows** (64-bit).
 - ✉️ **E-mails** as participants, or a whole table *№ · First name · Last name · Phone · E-mail* — the plugin takes the names (or the phone / e-mail when there are no names)
 - 👥 **Big lists, 100 – 500 – 1000+ people**: the wheel stays clean (names are shown while they are readable, then just coloured sectors with a clean centre), photos load in the background so Resolume never freezes
 
-### 🆕 What's new in 3.0
-- 🎡 **Wheel** and 🃏 **Randomizer** in one plugin — 1st press of *Spin Wheel* / *Randomize* switches the view, the next press starts the draw
-- 📋 **Winners List** — the wheel / card fades into a numbered list of all winners
-- 📋 Paste lists straight from **Google Sheets / Excel** (into the *Participants* field or `participants.txt`); `.csv` files in Resolume 7
-- 🖼️ Participant **photos**, the `Documents/LuckySpin` folder with live-updating `participants.txt`
-- 🏆 Animated 3D trophy and emoji (can be turned off)
-- 🔊 **Sound effects** — off by default (*Sound* + *Volume*)
-- 🎚️ Clear control panel in 5 groups, Ukrainian / English
-- ⚡ Fast: nothing is redrawn unless something changed (stable FPS)
-- 🖥️ **Resolume 6 and 7**, macOS (Apple Silicon + Intel) and Windows
-
 ### ✅ Compatibility — which file do I need?
 
 | | Resolume 7 (7.0.3+) | Resolume 6 |
@@ -178,6 +167,8 @@ and **TXT Path / Photo Folder** are text fields — easiest is to use the `Docum
 - 📝 Live list from `Documents/LuckySpin/participants.txt`, photos from `Documents/LuckySpin/Photos`
 - 🎊 Confetti, no repeats mode, 4 palettes, Ukrainian / English
 - 🔊 Built-in sound effects (synthesized, no sample files), off by default
+- 📋 Lists straight from Google Sheets / Excel; names, phone numbers, e-mails or a number range (`1-100`); 1000+ participants
+- 🖥️ Resolume 6 and 7 · macOS (Apple Silicon + Intel) and Windows · stable FPS
 
 <details>
 <summary>🛠️ Build from source (for developers)</summary>
@@ -209,17 +200,6 @@ Third-party: FFGL SDK, stb (public domain / MIT), GLEW, GLee, [Microsoft Fluent 
 - 🧾 **Змішані списки**: імена й номери в одному стовпці (ім'я на двох рядках, люди без номера)
 - ✉️ **Пошта (e-mail)** як учасники, або ціла таблиця *№ · Ім'я · Прізвище · Телефон · Email* — плагін бере імена (або телефон / пошту, якщо імен немає)
 - 👥 **Великі списки, 100 – 500 – 1000+ людей**: колесо лишається охайним (імена видно, поки їх можна прочитати, далі — кольорові сектори з чистим центром), фото вантажаться у фоні, тож Resolume не зависає
-
-### 🆕 Що нового у 3.0
-- 🎡 **Колесо** і 🃏 **Рандомайзер** в одному плагіні: перше натискання *Spin Wheel* / *Randomize* перемикає вигляд, наступне запускає розіграш
-- 📋 **Winners List**: колесо чи картка плавно змінюється пронумерованим списком усіх переможців
-- 📋 Списки можна вставляти прямо з **Google Таблиць / Excel** (у поле *Participants* або в `participants.txt`); `.csv` файли в Resolume 7
-- 🖼️ **Фото** учасників і папка `Документи/LuckySpin` з `participants.txt`, який оновлюється наживо
-- 🏆 Анімований 3D-кубок та емодзі (можна вимкнути)
-- 🔊 **Звукові ефекти**, за замовчуванням вимкнені (*Sound* + *Volume*)
-- 🎚️ Зрозуміла панель керування з 5 груп, українська / англійська
-- ⚡ Швидкодія: нічого не перемальовується без змін (стабільний FPS)
-- 🖥️ **Resolume 6 і 7**, macOS (Apple Silicon + Intel) і Windows
 
 ### ✅ Сумісність: який файл мені потрібен?
 
@@ -340,6 +320,8 @@ xattr -dr com.apple.quarantine ~/Documents/Resolume\ Arena\ 6/Extra\ Effects/Whe
 - 📝 Список береться з `Документи/LuckySpin/participants.txt` і оновлюється наживо, фото — з `Документи/LuckySpin/Photos`
 - 🎊 Конфетті, режим без повторів, 4 палітри, українська / англійська
 - 🔊 Вбудовані звукові ефекти (синтезовані, без звукових файлів), за замовчуванням вимкнені
+- 📋 Списки прямо з Google Таблиць / Excel; імена, номери телефонів, пошта або діапазон чисел (`1-100`); 1000+ учасників
+- 🖥️ Resolume 6 і 7 · macOS (Apple Silicon + Intel) і Windows · стабільний FPS
 
 <details>
 <summary>🛠️ Збирання з коду (для розробників)</summary>
