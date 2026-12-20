@@ -29,9 +29,18 @@
   🇬🇧 <a href="#english">English</a> &nbsp;|&nbsp; 🇺🇦 <a href="#ukrainian">Українська</a>
 </p>
 
-<p align="center">
-  <img src="docs/demo-wheel.gif" width="400" alt="Wheel of Fortune"> <img src="docs/demo-randomizer.gif" width="400" alt="Randomizer">
-</p>
+<div align="center">
+<table>
+<tr>
+<td align="center"><img src="docs/demo-wheel.gif" width="380" alt="Wheel of Fortune"><br><b>🎡 Wheel of Fortune · Колесо фортуни</b></td>
+<td align="center"><img src="docs/demo-randomizer-names.gif" width="380" alt="Randomizer with names"><br><b>🃏 Randomizer · Рандомайзер</b></td>
+</tr>
+<tr>
+<td align="center"><img src="docs/demo-randomizer-photos.gif" width="380" alt="Randomizer with photos"><br><b>🖼️ With photos · З фото</b></td>
+<td align="center"><img src="docs/demo-numbers.gif" width="380" alt="Random number 1-100"><br><b>🔢 Numbers 1–100 · Числа 1–100</b></td>
+</tr>
+</table>
+</div>
 
 ---
 
@@ -124,7 +133,7 @@ Documents/LuckySpin/
 
 > Text files must be saved as **UTF-8** (default in TextEdit "Plain Text" and in Notepad).
 
-<p align="center"><img src="docs/demo-winners-list.gif" width="480" alt="Winners List"></p>
+<p align="center"><img src="docs/winners-list.png" width="600" alt="Winners List"></p>
 
 ### 🎛️ Control panel
 
@@ -277,7 +286,7 @@ xattr -dr com.apple.quarantine ~/Documents/Resolume\ Arena\ 6/Extra\ Effects/Whe
 
 > Текстові файли треба зберігати в кодуванні **UTF-8**: так зберігає Блокнот і TextEdit у режимі «Простий текст».
 
-<p align="center"><img src="docs/demo-winners-list.gif" width="480" alt="Winners List"></p>
+<p align="center"><img src="docs/winners-list.png" width="600" alt="Winners List"></p>
 
 ### 🎛️ Панель керування
 
